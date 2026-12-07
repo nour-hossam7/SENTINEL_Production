@@ -1,0 +1,6 @@
+Source: CITIC-MTMC dataset by GTEC-UDC, https://zenodo.org/records/17512043
+Included: three original unmodified camera recordings from capture1: HallWide.mp4, PC.mp4, PF.mp4.
+All three are synchronized recordings from different spaces. Approx 172.7 seconds each, normalized to 25 FPS.
+The included mini-pack does NOT contain the complete release's ground-truth files, floor plan/calibration, or extra cameras.
+For 5 cameras, all capture sessions and GT reference, select the fully extracted Zenodo archive in the app sidebar.
+Dataset license: CC BY-NC-SA 4.0. Attribution and noncommercial limits apply.

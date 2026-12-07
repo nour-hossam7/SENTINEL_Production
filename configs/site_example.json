@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "site_name": "EXAMPLE ONLY - replace with verified floor plan",
+  "rooms": {
+    "Lobby": {"restricted": false},
+    "Hall": {"restricted": false},
+    "ServerRoom": {"restricted": true}
+  },
+  "cameras": {
+    "CAM_01": {"room": "Lobby"},
+    "CAM_02": {"room": "Hall"},
+    "CAM_03": {"room": "ServerRoom"}
+  },
+  "transitions": [
+    {"from": "CAM_01", "to": "CAM_02", "min_seconds": 1, "max_seconds": 20, "overlapping_views": false},
+    {"from": "CAM_02", "to": "CAM_01", "min_seconds": 1, "max_seconds": 20, "overlapping_views": false},
+    {"from": "CAM_02", "to": "CAM_03", "min_seconds": 2, "max_seconds": 15, "overlapping_views": false},
+    {"from": "CAM_03", "to": "CAM_02", "min_seconds": 2, "max_seconds": 15, "overlapping_views": false}
+  ]
+}

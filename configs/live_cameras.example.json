@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "sources": [
+    {"name": "CAM_01", "env_var": "SENTINEL_CAM_01_URL"},
+    {"name": "CAM_02", "env_var": "SENTINEL_CAM_02_URL"},
+    {"name": "CAM_03", "env_var": "SENTINEL_CAM_03_URL"}
+  ],
+  "site_config_path": "site_example.json",
+  "analysis": {
+    "model": "yolo11n.pt",
+    "appearance_backend": "hsv",
+    "stride": 3,
+    "min_track_samples": 3,
+    "max_gap_sec": 25.0,
+    "max_track_idle_sec": 3.0,
+    "match_appearance_min": 0.7,
+    "match_score_min": 0.72,
+    "ambiguity_margin": 0.06
+  },
+  "save_previews": false,
+  "report_every_frames": 20,
+  "max_observations": 10000,
+  "retry_seconds": 3.0,
+  "output_dir": "live_output"
+}

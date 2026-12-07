@@ -1,0 +1,53 @@
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Streamlit
+.streamlit/secrets.toml
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials/
+
+# Runtime outputs and temporary files
+*.log
+*.tmp
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Generated model and experiment outputs
+runs/
+*.pt
+*.pth
+*.onnx
+*.engine
+
+# Large video files
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# Keep project configuration and documentation
+!configs/
+!tests/
