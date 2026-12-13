@@ -26,7 +26,7 @@ FPS_GT = 25.0  # Dataset author: recordings normalized to 25 FPS.
 
 @dataclass
 class Settings:
-    model: str = 'yolo11n.pt'
+    model: str = 'models/yolo11n.pt'
     conf: float = 0.25
     imgsz: int = 640
     stride: int = 5
@@ -51,6 +51,8 @@ class Settings:
     site_config_path: Optional[str] = None  # verified camera/room topology JSON
     max_world_speed: Optional[float] = None  # only if calibrated world units per second
     allow_cross_camera_overlap: Optional[list] = None  # explicit pairs with overlapping views
+    iou: float = 0.7  # Ultralytics NMS IoU threshold; matches the library default
+    classes: Optional[list] = None  # defaults to person-only detection in YoloTracker
 
 
 def discover_dataset(root: str | Path) -> Path:
@@ -238,26 +240,390 @@ class ResNet18Features:
         return (feat/norm).tolist() if norm>1e-9 else None
 
 
+
 class YoloTracker:
+    """
+    YOLO11 person detector with duplicate filtering before ByteTrack.
+
+    Each YoloTracker instance owns an independent ByteTrack tracker.
+    Create one instance per camera and recreate it after reconnecting.
+    """
+
     def __init__(self, cfg: Settings):
+        from types import SimpleNamespace
+
         try:
+            import torch
             from ultralytics import YOLO
+            from ultralytics.trackers.byte_tracker import BYTETracker
         except ImportError as e:
-            raise RuntimeError('Install dependencies first: pip install -r requirements.txt') from e
-        self.model=YOLO(cfg.model)
-        self.cfg=cfg
+            raise RuntimeError(
+                "Install dependencies first: pip install -r requirements.txt"
+            ) from e
+
+        self.cfg = cfg
+        try:
+            self.conf = float(cfg.conf)
+            self.iou = float(cfg.iou)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('Detection confidence and IoU thresholds must be numeric.') from exc
+        if not math.isfinite(self.conf) or not 0.0 < self.conf <= 1.0:
+            raise ValueError('Detection confidence threshold must be in (0, 1].')
+        if not math.isfinite(self.iou) or not 0.0 < self.iou <= 1.0:
+            raise ValueError('Detection IoU threshold must be in (0, 1].')
+        if cfg.classes is not None and (
+            not isinstance(cfg.classes, (list, tuple))
+            or any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in cfg.classes)
+        ):
+            raise ValueError('Detection classes must be a list of nonnegative class IDs or None.')
+        project_dir = Path(__file__).resolve().parent
+
+        # Resolve YOLO weights relative to the project directory.
+        model_path = Path(cfg.model)
+        if not model_path.is_absolute():
+            model_path = project_dir / model_path
+            # Older version 1 configs used the bare filename while weights
+            # shipped under models/. Keep those configs local and download-free.
+            if not model_path.is_file() and Path(cfg.model).parent == Path('.'):
+                bundled_model = project_dir / 'models' / Path(cfg.model).name
+                if bundled_model.is_file():
+                    model_path = bundled_model
+
+        if not model_path.is_file():
+            raise FileNotFoundError(
+                f"YOLO model weights not found: {model_path}"
+            )
+
+        # Load the existing project ByteTrack configuration.
+        tracker_path = project_dir / "configs" / "custom_bytetrack.yaml"
+        if not tracker_path.is_file():
+            raise FileNotFoundError(
+                f"ByteTrack configuration not found: {tracker_path}"
+            )
+
+        try:
+            import yaml
+        except ImportError as e:
+            raise RuntimeError(
+                "PyYAML is required to read configs/custom_bytetrack.yaml. "
+                "Install it with: pip install PyYAML"
+            ) from e
+
+        with tracker_path.open("r", encoding="utf-8") as file:
+            tracker_config = yaml.safe_load(file) or {}
+
+        if tracker_config.get("tracker_type") != "bytetrack":
+            raise ValueError(
+                "custom_bytetrack.yaml must contain tracker_type: bytetrack"
+            )
+
+        # Convert the YAML settings into the namespace expected by Ultralytics.
+        tracker_args = SimpleNamespace(**tracker_config)
+
+        configured_device = cfg.device
+        if configured_device == 'auto':
+            self.device = 0 if torch.cuda.is_available() else 'cpu'
+        elif isinstance(configured_device, str) and configured_device.lower() == 'cpu':
+            self.device = 'cpu'
+        else:
+            device_text = str(configured_device).lower()
+            if device_text.startswith('cuda:'):
+                device_text = device_text.split(':', 1)[1]
+            if device_text == 'cuda':
+                device_text = '0'
+            if not device_text.isdigit():
+                raise ValueError("Invalid device. Use 'auto', 'cpu', or an available CUDA index such as '0'.")
+            device_index = int(device_text)
+            if not torch.cuda.is_available():
+                raise ValueError(f"CUDA device {device_index} requested, but CUDA is unavailable; choose device='cpu'.")
+            if device_index >= torch.cuda.device_count():
+                raise ValueError(f"CUDA device {device_index} is unavailable; this host has {torch.cuda.device_count()} CUDA device(s).")
+            self.device = device_index
+
+        self.model = YOLO(str(model_path))
+
+        # Ultralytics BYTETracker reads its settings from this namespace.
+        self._byte_tracker_class = BYTETracker
+        self._tracker_args = tracker_args
+        self.tracker = BYTETracker(
+            args=tracker_args
+        )
+        self.last_failure_stage = None
+
+        # Conservative duplicate-filter thresholds.
+        self.containment_threshold = 0.90
+        self.center_x_threshold = 0.25
+        self.bottom_alignment_threshold = 0.08
+
+        self.total_raw_detections = 0
+        self.total_kept_detections = 0
+        self.total_removed_detections = 0
+        self.inference_seconds_total = 0.0
+        self.inference_calls = 0
+        self.inference_successes = 0
+        self.inference_failures = 0
+        self.tracking_calls = 0
+        self.tracking_updates = 0
+        self.tracking_failures = 0
+        self.tracking_seconds_total = 0.0
+
+    @staticmethod
+    def _containment_ratio(box_a, box_b) -> float:
+        """Return intersection over the smaller area (symmetric containment)."""
+        ax1, ay1, ax2, ay2 = box_a
+        bx1, by1, bx2, by2 = box_b
+
+        ix1 = max(ax1, bx1)
+        iy1 = max(ay1, by1)
+        ix2 = min(ax2, bx2)
+        iy2 = min(ay2, by2)
+
+        intersection = (
+            max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        )
+        area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+        area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+        smaller_area = min(area_a, area_b)
+
+        if smaller_area <= 0.0:
+            return 0.0
+
+        return intersection / smaller_area
+
+    def _is_duplicate(self, candidate: dict, accepted: dict) -> bool:
+        """Check whether candidate is a near-identical nested person box."""
+        if candidate["class_id"] != accepted["class_id"]:
+            return False
+
+        containment = self._containment_ratio(
+            candidate["box"], accepted["box"]
+        )
+        if containment < self.containment_threshold:
+            return False
+
+        ax1, ay1, ax2, ay2 = candidate["box"]
+        bx1, by1, bx2, by2 = accepted["box"]
+
+        center_a = (ax1 + ax2) / 2.0
+        center_b = (bx1 + bx2) / 2.0
+        accepted_width = max(bx2 - bx1, 1.0)
+        accepted_height = max(by2 - by1, 1.0)
+
+        center_difference = abs(center_a - center_b) / accepted_width
+        bottom_difference = abs(ay2 - by2) / accepted_height
+
+        return (
+            center_difference <= self.center_x_threshold
+            and bottom_difference <= self.bottom_alignment_threshold
+        )
+
+    def _filter_duplicates(
+        self, detections: list[dict]
+    ) -> tuple[list[dict], list[dict]]:
+        """
+        Keep the highest-confidence box among detections that satisfy
+        the conservative duplicate conditions.
+        """
+        ordered = sorted(
+            detections,
+            key=lambda item: item["confidence"],
+            reverse=True
+        )
+
+        kept = []
+        removed = []
+
+        for candidate in ordered:
+            duplicate = any(
+                self._is_duplicate(candidate, accepted)
+                for accepted in kept
+            )
+
+            if duplicate:
+                removed.append(candidate)
+            else:
+                kept.append(candidate)
+
+        return kept, removed
 
     def __call__(self, frame: np.ndarray) -> list[dict]:
-        opts=dict(persist=True,tracker='bytetrack.yaml',classes=[0],conf=self.cfg.conf,
-                  imgsz=self.cfg.imgsz,verbose=False)
-        if self.cfg.device!='auto': opts['device']=self.cfg.device
-        result=self.model.track(frame,**opts)[0]
-        boxes=result.boxes
-        if boxes is None or boxes.id is None: return []
-        rects=boxes.xyxy.cpu().numpy()
-        ids=boxes.id.int().cpu().numpy()
-        scores=boxes.conf.cpu().numpy()
-        return [{'id':int(i),'box':[int(x) for x in xyxy],'conf':float(s)} for xyxy,i,s in zip(rects,ids,scores)]
+        import torch
+        from ultralytics.engine.results import Boxes
+
+        if frame is None or not isinstance(frame, np.ndarray):
+            raise ValueError("Input frame must be a valid NumPy array.")
+
+        if frame.size == 0:
+            raise ValueError("Input frame is empty.")
+
+        # 1. Detect people without running the built-in tracker.
+        self.last_failure_stage = None
+        inference_start = time.perf_counter()
+        try:
+            result = self.model.predict(
+                source=frame,
+                classes=[0] if self.cfg.classes is None else self.cfg.classes,
+                conf=self.conf,
+                iou=self.iou,
+                imgsz=self.cfg.imgsz,
+                device=self.device,
+                verbose=False
+            )[0]
+        except Exception:
+            self.last_failure_stage = "inference"
+            self.inference_failures += 1
+            raise
+        finally:
+            self.inference_seconds_total += time.perf_counter() - inference_start
+            self.inference_calls += 1
+        self.inference_successes += 1
+
+        raw_detections = []
+        if result.boxes is not None and len(result.boxes) > 0:
+            coordinates = result.boxes.xyxy.cpu().numpy()
+            scores = result.boxes.conf.cpu().numpy()
+            classes = result.boxes.cls.int().cpu().numpy()
+
+            for box, score, class_id in zip(
+                coordinates, scores, classes
+            ):
+                height, width = frame.shape[:2]
+                x1, y1, x2, y2 = (float(value) for value in box)
+                x1, x2 = max(0.0, min(float(width), x1)), max(0.0, min(float(width), x2))
+                y1, y2 = max(0.0, min(float(height), y1)), max(0.0, min(float(height), y2))
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                raw_detections.append({
+                    "box": [x1, y1, x2, y2],
+                    "confidence": float(score),
+                    "class_id": int(class_id)
+                })
+
+        # 2. Remove duplicate boxes before they reach ByteTrack.
+        filtered_detections, removed_detections = (
+            self._filter_duplicates(raw_detections)
+        )
+
+        self.total_raw_detections += len(raw_detections)
+        self.total_kept_detections += len(filtered_detections)
+        self.total_removed_detections += len(removed_detections)
+
+        # 3. Convert filtered detections into the Nx6 tensor expected by Boxes.
+        if filtered_detections:
+            filtered_data = [
+                item["box"] + [
+                    item["confidence"],
+                    float(item["class_id"])
+                ]
+                for item in filtered_detections
+            ]
+            filtered_tensor = torch.tensor(
+                filtered_data,
+                dtype=torch.float32
+            )
+        else:
+            filtered_tensor = torch.empty(
+                (0, 6),
+                dtype=torch.float32
+            )
+
+        # 4. Build the filtered Boxes object.
+        filtered_boxes = Boxes(
+            filtered_tensor,
+            orig_shape=frame.shape[:2]
+        )
+
+        # 5. Pass Boxes directly to ByteTrack. Keep tracking failures separate
+        # from successful detector calls and let the bridge isolate the camera.
+        tracking_start = time.perf_counter()
+        self.tracking_calls += 1
+        try:
+            tracks = self.tracker.update(filtered_boxes, frame)
+            self.tracking_updates += 1
+        except Exception:
+            self.last_failure_stage = "tracking"
+            self.tracking_failures += 1
+            raise
+        finally:
+            self.tracking_seconds_total += time.perf_counter() - tracking_start
+
+        # 5. Preserve the output contract used by run_analysis().
+        detections = []
+        if tracks is None or len(tracks) == 0:
+            return detections
+
+        for track in tracks:
+            x1, y1, x2, y2 = track[:4]
+            height, width = frame.shape[:2]
+            x1 = max(0, min(width, int(x1)))
+            y1 = max(0, min(height, int(y1)))
+            x2 = max(0, min(width, int(x2)))
+            y2 = max(0, min(height, int(y2)))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            track_id = int(track[4])
+            confidence = float(track[5])
+
+            detections.append({
+                "id": track_id,
+                "box": [
+                    x1, y1, x2, y2
+                ],
+                "conf": confidence
+            })
+
+        return detections
+
+    def recover_after_inference_failure(self, frame: np.ndarray) -> None:
+        """Advance this camera's ByteTrack state with an empty frame.
+
+        Ultralytics BYTETracker accepts an empty ``Boxes`` object (also used
+        for ordinary no-detection frames), allowing lost-track aging without
+        discarding IDs after one recoverable detector error. If that update
+        itself fails, replace only this instance's tracker to avoid retaining
+        potentially stale state.
+        """
+        import torch
+        from ultralytics.engine.results import Boxes
+
+        empty_boxes = Boxes(torch.empty((0, 6), dtype=torch.float32), orig_shape=frame.shape[:2])
+        started = time.perf_counter()
+        self.tracking_calls += 1
+        try:
+            self.tracker.update(empty_boxes, frame)
+            self.tracking_updates += 1
+        except Exception:
+            self.tracking_failures += 1
+            self.tracker = self._byte_tracker_class(args=self._tracker_args)
+        finally:
+            self.tracking_seconds_total += time.perf_counter() - started
+
+    def get_filter_statistics(self) -> dict:
+        return {
+            "raw_detections": self.total_raw_detections,
+            "kept_detections": self.total_kept_detections,
+            "removed_detections": self.total_removed_detections
+        }
+
+    def get_performance_statistics(self) -> dict:
+        """Return operational counters, not detection-accuracy metrics."""
+        return {
+            'inference_calls': self.inference_calls,
+            'inference_successes': self.inference_successes,
+            'inference_failures': self.inference_failures,
+            'detection_failures': self.inference_failures,
+            'inference_seconds_total': round(self.inference_seconds_total, 4),
+            'inference_fps': round(self.inference_successes / self.inference_seconds_total, 3)
+            if self.inference_seconds_total > 0 else None,
+            'tracking_calls': self.tracking_calls,
+            'tracking_updates': self.tracking_updates,
+            'tracking_failures': self.tracking_failures,
+            'tracking_update_failures': self.tracking_failures,
+            'tracking_seconds_total': round(self.tracking_seconds_total, 4),
+            'raw_detections': self.total_raw_detections,
+            'kept_detections': self.total_kept_detections,
+            'removed_detections': self.total_removed_detections,
+        }
 
 
 def summarize_tracklets(observations: list[dict], min_samples=3, max_idle_seconds=3.) -> list[dict]:
@@ -457,6 +823,7 @@ def run_analysis(dataset_root: str | Path, capture: str, cameras: list[str], cfg
         processed=0; unique_ids=set();last_crowd=-float('inf');inside_since={};reported=set()
         current=begin_frame
         writer=None
+        processing_started=time.perf_counter()
         try:
             while current<stop_frame:
                 ok,frame=cap.read()
@@ -527,9 +894,14 @@ def run_analysis(dataset_root: str | Path, capture: str, cameras: list[str], cfg
         finally:
             cap.release()
             if writer:writer.release()
+        processing_seconds=time.perf_counter()-processing_started
+        detector_stats=getattr(tracker,'get_performance_statistics',None)
         camera_stats.append({'camera':cam_name,'source':str(path),'fps':info['fps'],
                              'frames_processed':processed,'local_tracks':len(unique_ids),
                              'duration_processed_approx_s':round(processed*cfg.stride/info['fps'],2),
+                             'processing_seconds_total':round(processing_seconds,4),
+                             'processing_fps':round(processed/processing_seconds,3) if processing_seconds>0 else None,
+                             'detector':detector_stats() if callable(detector_stats) else None,
                              'camera_offset_sec':float((cfg.camera_offsets or {}).get(cam_name,0.0)),
                              'annotated_video':str(Path('videos')/f'{cam_name}.mp4') if writer else None})
         if progress:progress((cam_index+1)/len(cameras),f'{cam_name} complete')

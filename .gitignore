@@ -32,11 +32,13 @@ credentials/
 *.log
 *.tmp
 .pytest_cache/
+.pytest_tmp*/
 .mypy_cache/
 .ruff_cache/
 
 # Generated model and experiment outputs
 runs/
+outputs/
 *.pt
 *.pth
 *.onnx
@@ -47,6 +49,19 @@ runs/
 *.avi
 *.mov
 *.mkv
+
+# CITIC dataset: exclude raw data and BLE temporarily
+data/CITIC/BLE/
+data/CITIC/capture*/
+data/CITIC/map_config/
+
+# Keep CITIC metadata and ground truth
+!data/CITIC/
+!data/CITIC/*.txt
+!data/CITIC/*.md
+!data/CITIC/*.cff
+!data/CITIC/*.csv
+!data/CITIC/*.py
 
 # Keep project configuration and documentation
 !configs/

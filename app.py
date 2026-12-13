@@ -111,7 +111,7 @@ except Exception as e:
 1. Download the **763.4 MB** Zenodo release, not GitHub “Code → Download ZIP”.
 2. Extract it. You must see folders such as `capture1/HallWide.mp4`, `capture1/PC.mp4`, `capture1/PF.mp4`.
 3. Enter that extracted directory in the **left sidebar**.
-4. Run a controlled analysis; YOLO will download its detection weights the first time.
+4. Run a controlled analysis. YOLO weights must exist locally under `models/`; missing detector weights are not downloaded automatically.
 
 [Dataset archive on Zenodo](https://zenodo.org/records/17512043) · [Official dataset information](https://github.com/GTEC-UDC/citic-mtmc-dataset)
 
@@ -127,7 +127,10 @@ if not selected:st.sidebar.warning('Select a camera.')
 
 st.sidebar.divider()
 st.sidebar.markdown('**Analysis settings**')
-model=st.sidebar.selectbox('Detector model',['yolo11n.pt','yolo11s.pt','yolov8n.pt','yolo11m.pt'],index=0)
+model_dir=Path(__file__).resolve().parent/'models'
+available_models=sorted(str(p.relative_to(Path(__file__).resolve().parent)) for p in model_dir.glob('*.pt')) if model_dir.exists() else []
+model=st.sidebar.selectbox('Detector model',available_models or ['models/yolo11n.pt'],index=0,
+                           help='Only locally installed model weights are listed; missing weights are not downloaded automatically.')
 device=st.sidebar.selectbox('Inference device',['auto','cpu','0'],index=0,
                             help="Use 0 for NVIDIA GPU if PyTorch CUDA is installed; auto lets Ultralytics choose.")
 col_s,col_d=st.sidebar.columns(2)
@@ -136,13 +139,14 @@ duration=float(col_d.number_input('Length (s)',min_value=2.,max_value=3600.,valu
 stride=int(st.sidebar.slider('Process every Nth frame',min_value=1,max_value=15,value=5,
                               help='Higher N means faster but lower temporal detail.'))
 conf=float(st.sidebar.slider('YOLO confidence',.10,.90,.25,.05))
+iou=float(st.sidebar.slider('YOLO NMS IoU',.10,.90,.70,.05))
 min_sim=float(st.sidebar.slider('Minimum appearance similarity',.40,.95,.68,.01))
 max_gap=float(st.sidebar.slider('Maximum cross-camera gap (s)',1,120,25))
 
 st.sidebar.caption('Global IDs are similarity-based hypotheses, not verified personal identities. The default ResNet18 downloads ImageNet weights on first use.')
 
 st.title('🛡️ SENTINEL Version 1 | Multi-Camera Security Intelligence')
-st.info('Three original CITIC capture1 videos are bundled: HallWide (hall), PF (passage), PC (passage). No video upload required for your first run. The first YOLO/ResNet inference may need internet to download model weights.')
+st.info('Three original CITIC capture1 videos are bundled: HallWide (hall), PF (passage), PC (passage). No video upload is required for your first run. YOLO weights are loaded from the local models folder.')
 st.caption('Controlled, offline research workflow for CITIC-MTMC. Anonymous global track hypotheses, event evidence, and reference route analysis.')
 tabs=st.tabs(['📡 Dataset & Cameras','⚙️ Run AI','🎥 Video Monitor','🔗 Cross-Camera Journeys','🚨 Events & Review','🗺️ Ground Truth','📊 Reports & Evaluation','📷 Live Camera Bridge'])
 
@@ -236,14 +240,14 @@ with tabs[1]:
     max_idle=st.number_input('Split reused local ID after disappearance (seconds)',min_value=.5,max_value=30.,value=3.,step=.5)
     st.caption('A configured site overrides manual topology edges and enables review-only room transition alerts. Cross-camera overlap is rejected unless explicitly configured as overlapping views.')
     if st.button('🚀 Run analysis on selected cameras',type='primary',disabled=not selected or (topology_on and not edges) or (use_zone and not zones)):
-        settings=Settings(model=model,conf=conf,imgsz=640,stride=stride,start_sec=start,
+        settings=Settings(model=model,conf=conf,iou=iou,imgsz=640,stride=stride,start_sec=start,
            duration_sec=duration,device=device,min_track_samples=min_samples,
            match_appearance_min=min_sim,match_score_min=match_score,max_gap_sec=max_gap,
            allowed_edges=edges,zones=zones,crowd_threshold=crowd,calibration_file=cal or None,reid_onnx=onnx or None,camera_offsets=offsets,appearance_backend=appearance_backend,
            max_track_idle_sec=max_idle,site_config_path=site_file or None)
         progress_bar=st.progress(0.,text='Preparing tracker...')
         try:
-            with st.spinner('Loading YOLO weights / analyzing recordings. First run may download weights...'):
+            with st.spinner('Loading local YOLO weights / analyzing recordings...'):
                 output=run_analysis(catalog['root'],capture,selected,settings,RUNS,
                     progress=lambda val,msg: progress_bar.progress(min(1.,max(0.,val)),text=msg))
             st.session_state['active_run']=str(output)
@@ -252,7 +256,7 @@ with tabs[1]:
             st.rerun()
         except Exception as e:
             st.error(f'Analysis stopped: {e}')
-            st.info('Check CUDA/Ultralytics/PyTorch installation, free space, model download access and video paths. An interrupted run is not reported as successful.')
+            st.info('Check CUDA/Ultralytics/PyTorch installation, free space, local model weights and video paths. An interrupted run is not reported as successful.')
     if run_options:
         st.markdown('**Open a previous analysis**')
         chosen=st.selectbox('Saved run',run_options,format_func=lambda x:x.name,

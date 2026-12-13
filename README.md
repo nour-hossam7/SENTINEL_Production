@@ -1,0 +1,228 @@
+# SENTINEL Production
+
+**Multi-camera video analytics prototype for offline CITIC footage and local camera-stream experiments.**
+
+SENTINEL combines person detection, per-camera tracking, candidate cross-camera associations, route constraints, and human-review event summaries. It is a research and engineering prototype, not a verified security, access-control, or identity system. Cross-camera IDs and alerts are provisional and require human review.
+
+## 1. Project Overview
+
+The project provides a Windows-friendly Streamlit application for analyzing synchronized multi-camera video and a separate command-line bridge for experimental local file or RTSP/HTTP ingestion. The application can use the bundled CITIC capture1 videos or another compatible dataset root. The bundled HallWide, PC, and PF videos are original CITIC recordings; the supplied ground truth represents world/floor positions, not per-camera detections or identity labels. Dataset source and licensing notes are in `data/CITIC/`.
+
+## 2. Problem Statement
+
+Reviewing activity across several cameras requires keeping local tracks, camera timing, and site topology in context. This project provides tools to inspect those signals and create reviewable candidate associations. It does not establish a person's identity or authorization.
+
+## 3. Project Objectives
+
+- Run person detection and local tracking on selected video frames.
+- Present candidate cross-camera links with timing, appearance, and optional site constraints.
+- Produce inspectable reports and review-only room-transition events.
+- Exercise camera ingestion and health reporting with clear operational limits.
+
+## 4. Main Features
+
+- Streamlit views for dataset selection, analysis, video review, journeys, events, ground truth, reports, and saved live-bridge status.
+- YOLO person detection and independent ByteTrack state per tracker instance.
+- Optional HSV, ImageNet ResNet18, or user-provided ONNX appearance features.
+- Explicit room/camera transition constraints and aligned multi-camera video output.
+- A separate per-camera capture worker, bounded queue, reconnect handling, and health/status output for the local bridge.
+- CSV and JSON results, annotated videos, and an SQLite event log.
+- Optional dataset selection supports a fuller CITIC archive when the user has separately obtained it; the project bundle contains the three capture1 camera videos, not every archive asset.
+
+## 5. System Architecture
+
+`app.py` is the UI entry point. The offline analytics and tracker compatibility API remain in `citic_core.py`; site rules are in `site_security.py`. `live_bridge.py` coordinates independent capture workers from `video_processing/`, then publishes local status and review events. Application modules remain at the repository root because current imports, scripts, and Windows launchers use those stable paths; the project is not split into `src/` as part of this organization.
+
+```mermaid
+flowchart LR
+  UI[Streamlit app.py] --> CORE[citic_core.py]
+  CORE --> SEC[site_security.py]
+  BR[live_bridge.py] --> CAP[video_processing workers]
+  CAP --> TRACK[Per-camera YOLO and ByteTrack]
+  TRACK --> BR
+  BR --> STATUS[bridge_status.json]
+  BR --> DB[events.sqlite3]
+```
+
+## 6. Project Structure
+
+```text
+SENTINEL_Production/
+├── README.md
+├── app.py                         # Streamlit entry point
+├── citic_core.py                  # Offline analytics and YOLO/ByteTrack
+├── live_bridge.py                 # Local live/file bridge CLI
+├── site_security.py               # Site topology and review-event logic
+├── video_processing/              # Capture workers, queues, health
+├── configs/                       # Production and experimental examples
+├── data/CITIC/                    # Dataset metadata and ground truth
+├── models/                        # Local-only model weights, when supplied
+├── outputs/                       # Local diagnostics and generated output
+├── tests/                         # Automated tests (kept flat for path compatibility)
+├── tools/                         # Manual diagnostics and experiments
+├── scripts/                       # Setup and retention utilities
+├── docs/                           # Architecture, API, guides, operations, history
+├── START_WINDOWS.bat
+├── START_LIVE_WINDOWS.bat
+├── requirements.txt              # application and test dependencies
+└── pytest.ini
+```
+
+The root `cleanup_runs.py` and `validate_setup.py` are small compatibility entry points for their implementations under `scripts/`. The official test modules remain directly under `tests/`: their imports and repository-relative paths assume that layout. See [System Architecture](docs/architecture/system_architecture.md) for the data flow and [Version History](docs/development/version_history.md) for project changes.
+
+## 7. Core Components
+
+- **Application:** `app.py` presents the offline workflow and reads local bridge status.
+- **Analytics/tracking:** `citic_core.py` contains dataset processing, detection/tracking, tracklets, and result export.
+- **Site constraints:** `site_security.py` validates camera/room rules and creates review-only transition information.
+- **Ingestion:** `video_processing/capture.py` owns capture workers and bounded queues; `live_bridge.py` consumes them.
+- **Configuration:** `configs/live_cameras.example.json`, `configs/site_example.json`, and `configs/custom_bytetrack.yaml`.
+- **Developer utilities:** `tools/` contains experiments; `scripts/` contains setup and retention commands.
+
+Offline analysis writes a run directory with summaries, observations, tracklets, candidate links, events, occupancy data, and optional annotated videos. The live bridge writes its status and SQLite event log under its configured output directory. Generated run/output directories should remain local and follow the relevant retention policy.
+
+## 8. Computer Vision and Object Detection
+
+The tracker uses a locally available Ultralytics YOLO model. The default class selection is person class `0`; confidence and NMS IoU thresholds can be configured. Input detections are clipped to frame bounds before tracking. The project does not train a detector.
+
+## 9. Object Tracking
+
+Each `YoloTracker` instance owns its own Ultralytics `BYTETracker`. The stable output row is:
+
+```json
+{"id": 17, "box": [12, 20, 80, 190], "conf": 0.91}
+```
+
+IDs are local track labels, not verified people. The pre-tracking duplicate filter is a geometric heuristic. Two distinct people whose boxes overlap heavily may be suppressed; false-suppression accuracy has not been measured on annotated representative footage. Its thresholds are documented in the API/architecture guides and were not changed as part of repository organization.
+
+After a YOLO inference failure, the bridge advances that camera’s ByteTrack with an empty detection set when possible. If that update fails, or the tracker error stage is unknown, that camera’s tracker is recreated on its next frame. A failed frame has no recovered detections; repeated failures can age tracks out. Other cameras are unaffected. See [API contract](docs/api/api_contract.md).
+
+## 10. Video Ingestion and Camera Management
+
+Each configured live source has an independent capture worker and bounded queue. Queue overflow is reported; the default `drop_oldest` policy favors freshness. Reconnects advance a stream epoch and reset only the affected camera’s tracker. Local files reach `finished` at EOF. OpenCV timeout support and cancellation of blocked native reads depend on the backend. See [Video Ingestion](docs/guides/video_ingestion.md) and [Camera Health](docs/operations/camera_health.md).
+
+## 11. Security and Event Processing
+
+The example configuration refers to stream URLs through environment-variable names; do not put camera passwords in JSON or commit them. The bridge avoids writing complete source URLs and backend exception text to its status. `events.sqlite3` retains the existing `event_log` schema. Room-transition signals are review-only: there is no account authentication, RBAC, VMS/SIEM integration, or authorization decision. Enable preview storage only where recording is authorized and retention rules are approved.
+
+## 12. Installation
+
+On Windows, install Python 3.11 x64 with the Python launcher, then run `START_WINDOWS.bat`. It creates `.venv`, installs `requirements.txt` if required, and starts Streamlit. The first dependency installation needs package access. The launcher does not download YOLO model weights.
+
+For a manual environment, install the CPU or CUDA PyTorch build appropriate to the machine, then:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+## 13. Environment Setup
+
+Use the project-local `.venv`. Confirm the selected PyTorch/CUDA setup before running inference:
+
+```powershell
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+If PowerShell blocks activation, invoke `.\.venv\Scripts\python.exe` directly. `scripts/validate_setup.py` checks packages and can inspect an extracted dataset. The root `validate_setup.py` remains a compatible entry point.
+
+## 14. Dependencies
+
+`requirements.txt` contains both application dependencies and pytest. Install the machine-appropriate PyTorch wheel as required by the environment. There is one dependency manifest for this project.
+
+## 15. Model Weights Setup
+
+Place YOLO weights at `models/yolo11n.pt`, or set `analysis.model` to another existing local or absolute path. Weights are ignored by Git and are not included in this repository. Startup checks the file and does not silently download it. The ONNX appearance backend also requires a separately supplied model. Review third-party model terms before redistribution or deployment.
+
+## 16. Configuration
+
+- `configs/live_cameras.example.json`: camera source names, analysis options, queue/retry settings, and output location. Local paths are relative to the config file; stream values should come from environment variables.
+- `configs/site_example.json`: schema example only. Replace placeholder camera/room names and transition times with a measured, verified site layout.
+- `configs/custom_bytetrack.yaml`: the project's one shared ByteTrack configuration, used by production tracking and diagnostics.
+
+Do not use the example topology as a real building map. See [API contract](docs/api/api_contract.md) and [Troubleshooting](docs/guides/troubleshooting.md).
+
+## 17. Running the Application
+
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run app.py
+```
+
+Select the dataset root and cameras in the sidebar, configure the interval and sampling stride, then run the analysis. The supplied capture1 recordings are HallWide, PC, and PF. A full external dataset can be selected if available.
+
+## 18. Running Live Camera Mode
+
+Set authorized camera stream URLs in the environment, then launch the separate bridge:
+
+```powershell
+$env:SENTINEL_CAM_01_URL = 'rtsp://USER:PASSWORD@CAMERA/stream'
+.\.venv\Scripts\python.exe live_bridge.py --config configs\live_cameras.example.json
+```
+
+The URL above is a placeholder. Do not save real credentials in the config or shell history. To use the batch helper, run `START_LIVE_WINDOWS.bat` after setting the configured environment variables. The bridge writes `live_output/bridge_status.json` and `live_output/events.sqlite3`; previews are optional. No physical camera or RTSP endpoint has been verified by this project validation.
+
+## 19. Running Tests
+
+From the repository root, install `requirements.txt`, then run the verified suite command:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -v -p no:cacheprovider --basetemp .pytest_tmp_restructure
+```
+
+`pytest.ini` limits default collection to `tests/`. `tools/` contains manual diagnostics and is not part of the automated suite. To run the real-video tracker diagnostic explicitly, use `.\.venv\Scripts\python.exe tools\run_tracker_integration.py` from the repository root; local video and model weights are required.
+
+## 20. Validation Results
+
+The latest recorded full test run passed **57 tests**. The exact command above was run during this restructuring task; final results are recorded in [Validation](docs/operations/validation.md). A prior HallWide YOLO/ByteTrack run processed 1,500 frames and measured inference-only throughput; it is not end-to-end multi-camera FPS or an accuracy score. Historical V1 checks are retained in [Validation V1](docs/operations/validation_v1.md).
+
+## 21. Known Limitations
+
+- Person identity, cross-camera association accuracy, mAP, IDF1, HOTA, precision/recall, and security-event accuracy are not established.
+- CITIC ground truth contains floor/world coordinates, not camera bounding boxes and identity labels for these metrics.
+- Duplicate filtering may suppress distinct people with heavily overlapping boxes; no false-suppression rate is claimed.
+- Repeated detector failures can age tracks out. A failed frame cannot be reconstructed by the empty-update recovery policy.
+- Real camera/RTSP/NVR behavior, other hardware, a clean installation, and long-running deployment have not been validated.
+- There is no production authentication/RBAC, SIEM/VMS integration, or privacy/security certification.
+
+## 22. Development Guidelines
+
+- Preserve the tracker row, `run_bridge` interface, status keys, and SQLite schema unless a separately reviewed migration is approved.
+- Keep detector, tracking, camera, and topology behavior covered by tests; do not infer identity accuracy from successful execution.
+- Keep secrets and model weights local. Use fake streams and synthetic fixtures for deterministic tests.
+- Run tests from the repository root and keep diagnostic scripts outside `tests/`.
+
+## 23. Where to Add New Features
+
+- Dataset analytics and tracker interfaces: `citic_core.py`.
+- Room and transition rules: `site_security.py`.
+- Capture lifecycle and health: `video_processing/`.
+- Bridge orchestration/status: `live_bridge.py`.
+- UI: `app.py`.
+- Automated coverage: `tests/`; experiments and inspection utilities: `tools/`.
+- Repeatable setup/retention tasks: `scripts/`; examples: `configs/`; technical docs: the appropriate `docs/` subject folder.
+
+## 24. Team Responsibilities
+
+Organize future work by functional responsibility rather than person: application/UI, analytics and vision, tracking, video ingestion, topology/security rules, tests, operations, and documentation. Shared contracts are documented under `docs/api/` and `docs/architecture/`.
+
+## 25. Troubleshooting
+
+- **Missing model:** install weights locally under `models/` or provide an existing path in config.
+- **Stream offline:** check the environment variable, network access, URL, codec, and backend timeout support; keep secrets out of files.
+- **Dropped frames:** inspect `dropped_frames`, queue capacity, and `coverage_gaps`; adjust workload or queue policy for the use case.
+- **Tracker IDs change:** IDs are local, provisional, and may reset after reconnect or repeated failures.
+- **Cleanup:** `scripts/cleanup_runs.py --older-than-days 30` previews eligible generated runs. Add `--execute` only after reviewing the dry-run output. The root `cleanup_runs.py` command remains supported.
+
+See [Troubleshooting](docs/guides/troubleshooting.md) for more detail.
+
+## 26. Version History
+
+Version 1 added constrained route candidates, tracklet splitting, offset-aware montage output, review-only room events, a local bridge, and retention tooling. The maintained change summary is [Version History](docs/development/version_history.md).
+
+### ملخص عربي سريع
+
+SENTINEL نموذج أولي لتحليل تسجيلات متعددة الكاميرات ومراجعة النتائج؛ المعرّفات العامة والتنبيهات احتمالات للمراجعة وليست إثبات هوية أو صلاحية دخول. شغّل `START_WINDOWS.bat` لفتح واجهة Streamlit بعد إعداد Python، وضع أوزان YOLO محليًا في `models/`. تشغيل الكاميرات المباشرة منفصل وتجريبي عبر `START_LIVE_WINDOWS.bat` ومتغيرات البيئة؛ لم يتم التحقق من كاميرات RTSP فعلية. استخدم خريطة الغرف المثال كقالب فقط، واحفظ الفيديوهات والمخرجات وفق التصاريح وسياسة الاحتفاظ المناسبة.
+
+Dataset CITIC videos are licensed CC BY-NC-SA 4.0 according to the included metadata. The V1 change history records topology/time constraints, frozen candidate ambiguity evaluation, one-to-one predecessor/successor constraints, track-ID reuse splitting, offset-aware common-window montage, and review-only events. Review the dataset and dependency/model license terms before use or redistribution.

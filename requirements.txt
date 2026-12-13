@@ -1,8 +1,13 @@
+# Application
 streamlit>=1.38,<2
 ultralytics>=8.3,<9
-opencv-python>=4.8,<5
+opencv-python>=4.8,<6
 numpy>=1.26,<3
+PyYAML>=6,<7
 pandas>=2,<3
 plotly>=5.20,<7
 Pillow>=10,<13
 imageio-ffmpeg>=0.5,<1
+
+# Testing
+pytest>=8,<10
