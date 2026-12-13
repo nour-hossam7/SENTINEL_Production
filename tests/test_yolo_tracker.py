@@ -383,3 +383,47 @@ def test_real_bytetrack_expires_lost_id_after_configured_buffer():
 
     assert len(returned) == 1
     assert returned[0]['id'] != first[0]['id']
+
+
+@pytest.mark.parametrize('missing_updates', [30, 90])
+def test_real_bytetrack_preserves_id_after_temporary_occlusion(missing_updates):
+    detection = [[10, 10, 80, 150, 0.9, 0]]
+    tracker = make_tracker(
+        [detection, detection]
+        + [[] for _ in range(missing_updates)]
+        + [detection, detection]
+    )
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+
+    first = tracker(frame)
+    assert len(first) == 1
+    assert tracker(frame)[0]['id'] == first[0]['id']
+    for _ in range(missing_updates):
+        assert tracker(frame) == []
+
+    recovered = tracker(frame)
+    assert len(recovered) == 1
+    assert recovered[0]['id'] == first[0]['id']
+    assert tracker(frame)[0]['id'] == first[0]['id']
+
+
+def test_real_bytetrack_keeps_two_separate_tracks_distinct():
+    people = [
+        [10, 10, 70, 150, 0.9, 0],
+        [180, 10, 240, 150, 0.9, 0],
+    ]
+    tracker = make_tracker([people, people, people])
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+
+    first = tracker(frame)
+    second = tracker(frame)
+    third = tracker(frame)
+
+    assert len(first) == len(second) == len(third) == 2
+    first_by_position = sorted(first, key=lambda item: item['box'][0])
+    second_by_position = sorted(second, key=lambda item: item['box'][0])
+    third_by_position = sorted(third, key=lambda item: item['box'][0])
+    first_ids = [item['id'] for item in first_by_position]
+    assert first_ids[0] != first_ids[1]
+    assert [item['id'] for item in second_by_position] == first_ids
+    assert [item['id'] for item in third_by_position] == first_ids
