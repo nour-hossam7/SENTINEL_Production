@@ -17,6 +17,10 @@ IMAGE_SIZE = 640
 
 
 def main():
+    if not MODEL.is_file():
+        raise FileNotFoundError(f"Local YOLO weights not found: {MODEL.resolve()}")
+    if not VIDEO.is_file():
+        raise FileNotFoundError(f"Input video not found: {VIDEO.resolve()}")
     model = YOLO(str(MODEL))
 
     cap = cv2.VideoCapture(str(VIDEO))

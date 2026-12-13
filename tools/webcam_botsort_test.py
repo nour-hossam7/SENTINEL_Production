@@ -30,6 +30,10 @@ def main():
         csv_path = output_dir / "tracking_frames.csv"
         model_path = project_root / "models" / "yolo11n.pt"
         tracker_path = project_root / "configs" / "custom_botsort.yaml"
+        if not model_path.is_file():
+            raise FileNotFoundError(f"Local YOLO weights not found: {model_path}")
+        if not tracker_path.is_file():
+            raise FileNotFoundError(f"BoT-SORT configuration not found: {tracker_path}")
 
         cap = cv2.VideoCapture(0)
         if not cap.isOpened():

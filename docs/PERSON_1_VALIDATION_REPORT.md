@@ -1,0 +1,224 @@
+# Person 1 — Computer Vision and Video Processing Validation
+
+**Audit date:** 13 December 2026
+**Scope:** local YOLO person detection, ByteTrack and BoT-SORT diagnostics, frame ingestion, camera health, tests, and associated packaging/documentation.
+**Verdict:** **PARTIALLY COMPLETE**. Automated and local-recording validation passed. Accuracy claims and physical-camera validation remain blocked by missing annotations and unavailable hardware/infrastructure.
+
+## 1. Initial repository audit
+
+At the start of this task, `git status --short` was clean. The repository had the root Streamlit app and analytics core, a separate live bridge, per-camera capture workers, ByteTrack and BoT-SORT configs and webcam tools, five test modules, Windows launchers, one `requirements.txt`, and architecture/API/operations documentation. It did not yet include a Person 1 report, reproducible detection-operation report, or same-frame tracker comparison tool.
+
+The current source tree keeps application modules at the repository root for compatibility. Local `models/`, video data, and generated `outputs/` are intentionally excluded from version control. The three supplied capture1 videos are supplemented in the local working environment by HallSeg and Showroom captures; only the capture1 videos are guaranteed by the repository's bundled-media tests.
+
+## 2. Files inspected
+
+- Core runtime: `app.py`, `citic_core.py`, `live_bridge.py`, `site_security.py`, `video_processing/capture.py`, `video_processing/__init__.py`.
+- Detection/tracking: `configs/custom_bytetrack.yaml`, `configs/custom_botsort.yaml`, `tools/webcam_bytetrack_test.py`, `tools/webcam_botsort_test.py`, `tools/run_tracker_integration.py`, `tools/real_tracking_diagnostics.py`, and detector/tracker inspection tools under `tools/`.
+- Tests: all modules under `tests/`, including capture, bridge failure/reconnect, tracker contract, and real-media tests.
+- Packaging/operations: `requirements.txt`, `pytest.ini`, `.gitignore`, `START_WINDOWS.bat`, `START_LIVE_WINDOWS.bat`, and relevant setup scripts.
+- Documentation: README, API contract, architecture, camera health, video ingestion, installation/testing, troubleshooting, validation history, and dataset metadata.
+
+## 3. Implementation and changes
+
+### Detection
+
+`YoloTracker` resolves model paths locally and checks that the weights file exists before constructing Ultralytics YOLO. A missing file raises a clear `FileNotFoundError`; this path does not substitute an online model. The offline and bridge orchestrators process cameras serially, so they now create one detector model and share it across per-camera `YoloTracker` wrappers. Each wrapper still has its own independent ByteTrack instance. This removes redundant per-camera YOLO model loading without sharing track state. Default classes are `[0]` (person), confidence defaults to `0.25`, device `auto` selects CUDA when available and CPU otherwise, and explicit unavailable CUDA requests fail clearly. The tracked output contract remains:
+
+```json
+{"id": 17, "box": [12, 20, 80, 190], "conf": 0.91}
+```
+
+The output box is pixel `xyxy`; `id` is tracker-local and `conf` is a detector confidence. The existing constructor and behavior tests cover missing weights, confidence/device validation, clipping, detections, and output shape.
+
+Added `tools/person1_detection_evaluation.py`. It checks for the local weights first, processes approved local video files, and writes frame CSV plus timestamped JSON summaries under `outputs/person1/detection/`. It reports number of detections, confidence distribution, inference time/FPS, and end-to-end processing FPS. The dataset GT contains world/floor positions rather than camera boxes, so the report writes precision/recall/F1 and FP/FN as unavailable (`null`); it does not manufacture labels.
+
+### Tracking and local-ID scope
+
+- A **local Track ID** is an Ultralytics tracker label for one tracker instance. It is not a person identity.
+- A **Camera ID** names the source handled by that tracker.
+- A **Tracker Epoch** changes on stream reconnect. The live observation key includes camera and epoch, e.g. `CAM:E2:L4`, preventing a newly reset tracker ID from colliding with a previous stream generation.
+- A **Track Segment ID** is produced when offline tracklet summarization splits a reused local ID after an idle interval; suffixes such as `:S2` are segment labels, not global identities.
+
+The ByteTrack YAML retains the required settings unchanged: high `0.25`, low `0.1`, new `0.25`, buffer `90`, match `0.8`, and fused score enabled. The tracker has independent state per instance. Its configured 90-frame lost buffer is not a promise that a returning person will retain an ID; matching can fail earlier if detections no longer fit the motion/overlap association. Expired tracks are removed. A regression test confirms that a detection after expiration receives a different local ID. The webcam diagnostics record first/last seen frames, observation counts, disappear/reappear flags and per-frame ID lists.
+
+BoT-SORT remains a separate diagnostic; production `YoloTracker` continues using the shared ByteTrack YAML. The BoT-SORT config uses `with_reid: True` and explicitly points to the local `models/yolo11n.pt` encoder. Inspection of the installed Ultralytics 8.4.235 source showed that `BOTSORT.init_track` calls its configured encoder with the image and detection boxes. Its explicit `.pt` encoder uses the YOLO embedding path on detection crops. This avoids depending on `model: auto` and native predictor feature handoff. A direct BOTSORT update and the same-frame comparison run verified encoder initialization and feature creation on CPU and CUDA. These are generic YOLO detector embeddings, not features from a model trained for person Re-ID; they do not establish identity.
+
+Added `tools/compare_trackers.py`. Each selected frame is detected once with the same local YOLO11n weights, person class, confidence `0.25`, image size `640`, and device. The same CPU `Boxes` detection object is supplied to the independent ByteTrack and BoT-SORT instances. Per-frame IDs and observable track spans/gaps are saved below `outputs/person1/tracking/`. It reports shared inference cost, per-tracker update cost, estimated single-tracker pipeline FPS, process CPU time, sampled process RSS and PyTorch allocated GPU memory when available.
+
+No identity labels are available. The comparison explicitly omits ID switches, IDF1, HOTA, identity fragmentation accuracy, false associations, and missed-person identity metrics. A number of IDs and a longest observed span are descriptive tracker outputs only.
+
+### Ingestion and camera health
+
+`CameraManager` creates an independent capture thread and bounded queue per camera. Queue policy is `drop_oldest` by default; `drop_newest` is also supported. Drops are counted, and processed frame-index discontinuities become coverage gaps. Live sources retry with capped exponential backoff. Local files stop at EOF. A reconnect advances the stream epoch and causes only that camera's tracker to be recreated. On a YOLO inference error, the affected ByteTrack is advanced with an empty frame when supported; a failed recovery or a tracking/unknown-stage error causes camera-local reset. Other camera workers and trackers continue independently.
+
+Capture health tracks connection state, last successful wall timestamp, monotonic arrival, queue occupancy, dropped frames, failed opens/reads, reconnect counts, FPS, latency, uptime and coverage gaps. The bridge publishes periodic snapshots even when no frame arrives; offline status is derived from the configured no-frame timeout. `updated_unix` is the status snapshot update time. Source-media position, local wall-clock receipt time and monotonic duration/latency are distinct. The project does not claim UTC synchronization or measured clock uncertainty for cameras.
+
+Audit finding fixed: completed capture outage histories and processed bridge frame-gap histories previously accumulated without an in-memory bound. Both now retain at most the latest 200 records; published coverage history remains capped at 200. Two regression tests exercise both bounds. This does not change the status field names or SQLite schema.
+
+Timeout behavior depends on the active OpenCV backend. Shutdown attempts bounded joins and best-effort release but cannot portably cancel every possible stuck native read. Fake-source tests do not establish physical RTSP/NVR behavior.
+
+### Dependencies, model, and encoders
+
+The project maintains one `requirements.txt`. It now pins `ultralytics==8.4.235` because tracker internals and BoT-SORT encoder routing are version-sensitive, and explicitly includes `lap>=0.5.12,<0.6` for the assignment solver. PyTorch remains a separately selected CPU/CUDA build to avoid imposing an incompatible wheel. OpenCV, NumPy, PyYAML, and `imageio-ffmpeg` are listed. The installed imageio FFmpeg binary advertises `libx264`.
+
+Validated local model: `models/yolo11n.pt`, size 5,613,764 bytes, SHA-256:
+
+```text
+0EBBC80D4A7680D14987A577CD21342B65ECFD94632BD9A8DA63AE6417644EE1
+```
+
+The model is local-only and remains ignored by Git. Core and standalone diagnostics check the path before loading. Optional ResNet18 mode uses ImageNet weights and may fetch those if absent from the local Torch cache; that optional path is not required for the default HSV analysis. Optional ONNX Re-ID requires a separately supplied local model and compatible preprocessing.
+
+## 4. Environment and validation evidence
+
+### Environment observed
+
+| Component | Observed version/state |
+|---|---|
+| OS | Windows |
+| Python | 3.12.10 |
+| OpenCV | 5.1.0 (`opencv-python` package 5.1.0.95) |
+| NumPy | 2.5.5 |
+| PyTorch | 2.14.1+cu126; CUDA available |
+| torchvision | 0.29.1+cu126 |
+| Ultralytics | 8.4.235 |
+| PyYAML | 6.0.4 |
+| pytest | 9.2.0 |
+| lap | 0.5.14 |
+| imageio-ffmpeg | 0.8.2; packaged FFmpeg v9.0.2, `libx264` listed |
+| Pillow | 13.0.0 installed; `requirements.txt` currently allows `>=10,<13`, so this local environment is outside that manifest constraint |
+| Model | Local `models/yolo11n.pt`; SHA-256 above |
+
+`pip check` reported no broken installed-package requirements, though it does not check the project manifest as a whole. Core CV imports, YAML and tracker libraries work. The installed Pillow 13.0.0 is outside the project's declared Pillow `<13` range. **Streamlit, pandas, and Plotly are absent from this existing `.venv`**, despite being in `requirements.txt`; therefore the Streamlit UI was not launched. No dependencies were installed. A separate clean environment was not created because installation would require downloading packages and selecting a separate PyTorch build; this remains unverified. `START_WINDOWS.bat` would detect its missing imports and attempt dependency installation, so it was inspected but not run. `live_bridge.py --help` was run successfully; the live launcher was not run against camera endpoints.
+
+### Automated tests and checks
+
+Executed checks:
+
+- Focused Person 1 tests: `.\.venv\Scripts\python.exe -m pytest -v -p no:cacheprovider --basetemp .pytest_tmp_person1_focused tests/test_person1_diagnostics.py tests/test_core.py tests/test_yolo_tracker.py tests/test_video_processing.py tests/test_bundled_real_media.py` ??? **57 passed**.
+- Full repository tests: `.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --basetemp .pytest_tmp_person1_final2` ??? **65 passed in 8.86 seconds**.
+- Compiled all **29 Python source files** with built-in `compile()` without writing bytecode.
+- Parsed every project YAML and JSON configuration successfully.
+- `live_bridge.py --help`, `tools/person1_detection_evaluation.py --help`, and `tools/compare_trackers.py --help` all succeeded.
+- Ran `validate_setup.py`; it confirmed the installed CV/model packages and reported the missing UI packages listed above. `pip check` reported no broken installed-package requirements.
+- FFmpeg encoder enumeration succeeded and showed `libx264`.
+- `git diff --check` completed without whitespace errors (Git emitted line-ending normalization warnings for existing CRLF files).
+
+The automated camera tests use deterministic mocks/files; they verify isolation, queue bounds, outage and reconnect state, frame/timestamp behavior, and bridge contracts. They do not claim physical camera validation.
+
+### Detection evaluation: observed operational results
+
+Command:
+
+```powershell
+.\.venv\Scripts\python.exe tools/person1_detection_evaluation.py --max-frames 300 --device auto
+```
+
+On the observed CUDA device, the command processed the first 300 decoded frames of each of five local capture1 video files (1,500 frames total): 474 person detections, 27.4327 seconds measured inference, 54.679 inference calls/second, and 45.554 end-to-end sampled processing frames/second. Confidence distribution across returned detections: min 0.2501, median 0.8370, p90 0.9177, max 0.9455. The first 300 frames of PC, PF and Showroom produced zero detections; this says nothing about missed people because there are no image labels and the sample may contain no visible people. HallSeg returned 290, HallWide 184. These are run-specific operational summaries, not accuracy results.
+
+Files were written under `outputs/person1/detection/` as timestamped CSV and JSON. Precision, recall, F1, false positives and false negatives were not measured.
+
+### ByteTrack vs BoT-SORT observed comparison
+
+GPU command:
+
+```powershell
+.\.venv\Scripts\python.exe tools/compare_trackers.py --max-frames 120 --device auto
+```
+
+On the same first 120 HallWide frames and 56 detections, estimated ByteTrack pipeline throughput was 40.949 frames/second; BoT-SORT with explicit YOLO crop embeddings was 25.372 frames/second. Tracker update times were 0.0964 seconds and 1.8956 seconds, respectively. Observed unique local IDs were 3 and 1. Process CPU time was 10.61 seconds over 4.87 seconds elapsed (about 2.18 average CPU cores). Process RSS sampled after frames peaked at about 1.53 GB; PyTorch allocated GPU peak was about 104 MB. These values are from one short run, include runtime/environment effects, and do not indicate which tracker was more accurate.
+
+CPU command:
+
+```powershell
+.\.venv\Scripts\python.exe tools/compare_trackers.py --max-frames 120 --device cpu
+```
+
+This also completed with 120 frames and 56 detections. Estimated pipeline throughput was 13.792 frames/second for ByteTrack and 8.817 for BoT-SORT; sampled process RSS peaked at about 939 MB. Process CPU time was 106.81 seconds over 13.85 seconds elapsed (about 7.71 average CPU cores), reflecting threaded CPU work. No identity or quality metric can be computed from these outputs.
+
+Each comparison writes a timestamped per-frame CSV and JSON summary below `outputs/person1/tracking/`. CPU timing and RSS are process-level observations; RSS sampling may miss brief peaks, and PyTorch GPU allocation omits some driver/context memory.
+
+The detection report is `outputs/person1/detection/detection_summary_20261213T153718Z.json` with corresponding `detection_frames_20261213T153718Z.csv`. The final comparison summaries are `outputs/person1/tracking/tracker_comparison_summary_20261213T154232Z.json` (CPU) and `tracker_comparison_summary_20261213T154316Z.json` (CUDA), with matching frame CSVs. Earlier exploratory comparison outputs remain in the same ignored output folder. The first CUDA comparison attempt exposed a CUDA-to-NumPy boundary error and left a header-only `tracker_comparison_frames_20261213T153802Z.csv`; after converting detections to CPU once, the comparison completed on CPU and CUDA. That initial partial file is retained as a run artifact.
+
+## 5. Manual validation procedure
+
+Run from the repository root with the project environment and local weights available.
+
+### Webcam tracking
+
+ByteTrack:
+
+```powershell
+.\.venv\Scripts\python.exe tools/webcam_bytetrack_test.py
+```
+
+BoT-SORT:
+
+```powershell
+.\.venv\Scripts\python.exe tools/webcam_botsort_test.py
+```
+
+Test separately with one person, then two people, a brief exit/return, partial occlusion, and different lighting. Record whether local IDs persist, split or switch; do not label a returned ID as the same real person without independent ground truth. The ByteTrack CSV is under `outputs/webcam_tracking/`; BoT-SORT uses `outputs/webcam_botsort/`. Press Q to stop. Both tools release the camera and destroy windows in `finally`.
+
+### Camera failure/recovery
+
+Only test with an authorized source. For a local deterministic check, use the fake-capture tests in `tests/test_video_processing.py`; they cover failed open/read, a stalled source, queue overflow, reconnect epochs, stale queued-frame removal, health gaps, and one-camera recovery while another proceeds. For a real stream, first confirm permission and a safe noncritical feed, observe `bridge_status.json`, interrupt that source only, then restore it. Verify its offline/reconnecting status, new epoch and camera-local tracker reset while the other source continues. No physical disconnect test was run in this audit.
+
+### Multiple sources
+
+Configure two authorized local video files in a copied test config, or use fake sources in tests. Give each source a distinct camera name. Cause one source to fail while the second keeps producing frames. Confirm independent queues/status, that only the failed camera reconnects/resets, and that frame gaps and errors identify the correct source. Do not place stream credentials in config files.
+
+## 6. Remaining limitations
+
+- CITIC GT has world-space positions, not per-camera detection boxes or identity labels. Precision/recall/F1, ID switches, IDF1, HOTA, false association, and missed-identity scores are not available.
+- The operational detector sample is not stratified or hand-labeled for clear visibility, occlusion, multiple people, distance or lighting. Those scenarios need approved annotated clips for defensible evaluation.
+- BoT-SORT uses generic YOLO11n crop embeddings. They are not person-ReID-trained. Appearance can fail or confuse similar clothing; no identity assurance is claimed.
+- ByteTrack/BoT-SORT local IDs can change on lost-track expiry, poor overlap, reconnect, reset or process restart. Neither tool assigns one permanent ID to a person for a day.
+- No physical webcam, RTSP/NVR endpoint, actual network interruption, long-running day test, or camera clock synchronization test was performed.
+- The current `.venv` lacks Streamlit/pandas/Plotly; app UI startup and clean installation are blocked until dependencies are installed in a suitable environment.
+- OpenCV native timeout and forced cancellation remain backend-dependent. `libx264` is present in the bundled FFmpeg, but a browser playback matrix was not tested.
+- CPU/GPU performance numbers are local short-run measurements and are not deployment capacity guarantees.
+
+## 7. Definition of Done matrix
+
+| Area | Status | Evidence / remaining work |
+|---|---|---|
+| Local YOLO11n, missing-file validation, no silent download in core/evaluation/webcam paths | PASS | Local model loaded on video; prechecks and constructor validation inspected/tested. |
+| Person class, confidence, box/confidence output contract, device validation | PASS | Existing unit tests and operational evaluation; local CPU and CUDA modes exercised. |
+| Detection precision/recall/F1 and FP/FN | BLOCKED | No image-space detection labels; report leaves them null. |
+| Approved sample detection conditions stratified by lighting/occlusion/distance | PARTIAL | Real local videos sampled, but no curated scenario annotations. |
+| ByteTrack output, persistent per-call tracking, multi-person behavior | PASS | Existing detector/tracker tests and same-frame video run. |
+| Lost-track expiry / new local ID after expiration | PASS | New real ByteTracker regression test with configured buffer. |
+| BoT-SORT independent config, encoder init, feature extraction, CPU/CUDA execution | PASS | Direct update and same-frame comparison runs on CPU and CUDA. |
+| Tracker identity accuracy comparison (ID switches, IDF1, HOTA, false links) | BLOCKED | No labeled image identity ground truth; no unsupported metrics reported. |
+| Camera/epoch/segment ID separation and reconnect reset | PASS | Namespaced keys, tracklet segment suffix, bridge epoch implementation and reconnect tests. |
+| Lifecycle timestamps/events for analytics and diagnostic track summaries | PARTIAL | Tracklet times and webcam summaries exist; there is no durable per-track termination event stream contract. |
+| Bounded per-camera queues, overflow/drop counts, frame gaps and source timestamps | PASS | Deterministic capture tests; added regression tests bound gap-history memory to 200. |
+| Camera isolation, reconnects, health and failure reporting | PASS | Fake-source multi-camera/reconnect/bridge health tests pass. |
+| Real physical camera, RTSP and real disconnect/reconnect | BLOCKED | No authorized hardware/source available; manual procedure supplied. |
+| Python/dependency declaration, lap, model file, FFmpeg encoder | PASS | `pip check`, imports, model checksum, lap and `libx264` verified in existing environment. |
+| Clean environment install | BLOCKED | Not created; network install and separate PyTorch selection not performed. Existing venv lacks UI packages. |
+| Automated test suite and documentation | PASS | Final test/check outcomes are included in this report; manual procedure included. |
+
+## 8. Files created or modified
+
+Created:
+
+- `tools/person1_detection_evaluation.py`
+- `tools/compare_trackers.py`
+- `tests/test_person1_diagnostics.py`
+- `docs/PERSON_1_VALIDATION_REPORT.md`
+
+Modified:
+
+- `requirements.txt` (pins installed Ultralytics and declares `lap` explicitly)
+- `README.md` (links and commands for diagnostics/report)
+- `tools/webcam_bytetrack_test.py` and `tools/webcam_botsort_test.py` (explicit local weight/config validation before load)
+- `tools/inspect_raw_detections.py` (local model/video checks before load)
+- `tests/test_core.py` and `tests/test_yolo_tracker.py` (detector sharing with isolated trackers; lost-ID expiration regression)
+- `docs/architecture/system_architecture.md` (shared detector model and independent per-camera tracker boundary)
+- `video_processing/capture.py` and `live_bridge.py` (bound in-memory gap histories)
+- `tests/test_video_processing.py` (gap-history bound regressions)
+- `docs/operations/camera_health.md` (bounded history semantics)
+
+Intentionally unchanged: `citic_core.py` detection/tracking output contract and duplicate thresholds, both tracker YAML settings, `app.py`, database schema, and public bridge/capture API. No Person 2/3/4 modules were modified.

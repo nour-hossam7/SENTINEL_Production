@@ -20,6 +20,15 @@ from citic_core import Settings, YoloTracker, ReIDOnnx, ResNet18Features, hsv_fe
 from site_security import load_site, room_events, predict_next_cameras
 from video_processing import CameraManager
 
+MAX_COVERAGE_GAPS = 200
+
+
+def _append_coverage_gap(gaps, gap):
+    """Retain only the newest coverage records in bridge process memory."""
+    gaps.append(gap)
+    if len(gaps) > MAX_COVERAGE_GAPS:
+        del gaps[:-MAX_COVERAGE_GAPS]
+
 
 def read_config(path):
     path = Path(path).resolve()
@@ -137,6 +146,17 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
     streams = {}
     trackers = {}
     resolved_sources = {}
+    shared_detector_model = None
+
+    def create_tracker(camera_id):
+        nonlocal shared_detector_model
+        if tracker_factory:
+            return tracker_factory(camera_id, cfg)
+        tracker = YoloTracker(cfg, shared_model=shared_detector_model)
+        if shared_detector_model is None:
+            shared_detector_model = tracker.model
+        return tracker
+
     for source in conf['sources']:
         name = source['name']
         uri = _source_value(source, Path(config_path).resolve().parent)
@@ -150,7 +170,7 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
         # Every camera owns an independent tracker and capture queue. An
         # initialization failure stays attached to this camera's health row.
         try:
-            trackers[name] = tracker_factory(name, cfg) if tracker_factory else YoloTracker(cfg)
+            trackers[name] = create_tracker(name)
         except Exception as exc:
             trackers[name] = None
             streams[name]['last_error'] = f"tracker initialization failed: {type(exc).__name__}"
@@ -269,7 +289,7 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
                     state['last_packet_timestamp'] = None
                     state['last_packet_monotonic'] = None
                     try:
-                        trackers[cam] = tracker_factory(cam, cfg) if tracker_factory else YoloTracker(cfg)
+                        trackers[cam] = create_tracker(cam)
                     except Exception as exc:
                         trackers[cam] = None
                         state['errors'] += 1
@@ -278,7 +298,7 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
                 previous_frame = 0 if epoch_changed else (state['last_frame_index'] or 0)
                 if packet.frame_index > previous_frame + 1:
                     missing = packet.frame_index - previous_frame - 1
-                    coverage_gaps.append({
+                    _append_coverage_gap(coverage_gaps, {
                         'camera_id': cam, 'type': 'frame_index_gap',
                         'start_timestamp': state['last_packet_timestamp'], 'end_timestamp': packet.capture_timestamp,
                         'duration_seconds': round(max(0.0, packet.arrival_monotonic - state['last_packet_monotonic']), 3)
@@ -303,7 +323,7 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
                 frame = packet.frame
                 try:
                     if trackers[cam] is None:
-                        trackers[cam] = tracker_factory(cam, cfg) if tracker_factory else YoloTracker(cfg)
+                        trackers[cam] = create_tracker(cam)
                     detections = trackers[cam](frame)
                     state['last_error'] = None
                 except Exception as exc:

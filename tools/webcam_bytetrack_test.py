@@ -24,7 +24,11 @@ def main():
     try:
         from ultralytics import YOLO
 
-        output_dir = Path(__file__).resolve().parents[1] / "outputs" / "webcam_tracking"
+        project_root = Path(__file__).resolve().parents[1]
+        model_path = project_root / "models" / "yolo11n.pt"
+        if not model_path.is_file():
+            raise FileNotFoundError(f"Local YOLO weights not found: {model_path}")
+        output_dir = project_root / "outputs" / "webcam_tracking"
         output_dir.mkdir(parents=True, exist_ok=True)
         csv_path = output_dir / "tracking_frames.csv"
 
@@ -32,7 +36,7 @@ def main():
         if not cap.isOpened():
             raise RuntimeError("Could not open webcam. Check camera permissions.")
 
-        model = YOLO("models/yolo11n.pt")
+        model = YOLO(str(model_path))
         print("Webcam opened successfully. Press Q to stop tracking.")
         print(f"Per-frame diagnostics: {csv_path}")
 

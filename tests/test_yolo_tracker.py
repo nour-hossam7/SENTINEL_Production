@@ -111,6 +111,21 @@ def test_constructor_local_path_yaml_and_independent_trackers(tmp_path, monkeypa
     assert args_seen[0].track_buffer == 90
 
 
+def test_constructor_can_share_detector_without_sharing_bytetrack(tmp_path, monkeypatch):
+    loaded, _ = patch_constructor_dependencies(monkeypatch)
+    weights = tmp_path / 'detector.pt'
+    weights.touch()
+
+    first = YoloTracker(Settings(model=str(weights), device='cpu'))
+    second = YoloTracker(
+        Settings(model=str(weights), device='cpu'), shared_model=first.model,
+    )
+
+    assert len(loaded) == 1
+    assert first.model is second.model
+    assert first.tracker is not second.tracker
+
+
 def test_constructor_legacy_models_fallback_and_missing_weights(tmp_path, monkeypatch):
     loaded, _ = patch_constructor_dependencies(monkeypatch)
     project_root = tmp_path / 'project'
@@ -352,3 +367,19 @@ def test_inference_failure_can_advance_real_bytetrack_with_empty_boxes():
     assert tracker(frame) == []  # ByteTrack needs its normal activation frame.
     assert tracker(frame)
     assert tracker.get_performance_statistics()['tracking_updates'] == 3
+
+
+def test_real_bytetrack_expires_lost_id_after_configured_buffer():
+    detection = [[10, 10, 80, 90, 0.9, 0]]
+    tracker = make_tracker([detection] + [[] for _ in range(91)] + [detection, detection])
+    frame = np.zeros((100, 120, 3), dtype=np.uint8)
+
+    first = tracker(frame)
+    assert len(first) == 1
+    for _ in range(91):
+        assert tracker(frame) == []
+    assert tracker(frame) == []  # New tracks are unconfirmed until a second match.
+    returned = tracker(frame)
+
+    assert len(returned) == 1
+    assert returned[0]['id'] != first[0]['id']

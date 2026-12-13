@@ -76,7 +76,7 @@ The root `cleanup_runs.py` and `validate_setup.py` are small compatibility entry
 - **Analytics/tracking:** `citic_core.py` contains dataset processing, detection/tracking, tracklets, and result export.
 - **Site constraints:** `site_security.py` validates camera/room rules and creates review-only transition information.
 - **Ingestion:** `video_processing/capture.py` owns capture workers and bounded queues; `live_bridge.py` consumes them.
-- **Configuration:** `configs/live_cameras.example.json`, `configs/site_example.json`, and `configs/custom_bytetrack.yaml`.
+- **Configuration:** `configs/live_cameras.example.json`, `configs/site_example.json`, the shared `configs/custom_bytetrack.yaml`, and the independent `configs/custom_botsort.yaml` webcam diagnostic.
 - **Developer utilities:** `tools/` contains experiments; `scripts/` contains setup and retention commands.
 
 Offline analysis writes a run directory with summaries, observations, tracklets, candidate links, events, occupancy data, and optional annotated videos. The live bridge writes its status and SQLite event log under its configured output directory. Generated run/output directories should remain local and follow the relevant retention policy.
@@ -141,6 +141,7 @@ Place YOLO weights at `models/yolo11n.pt`, or set `analysis.model` to another ex
 - `configs/live_cameras.example.json`: camera source names, analysis options, queue/retry settings, and output location. Local paths are relative to the config file; stream values should come from environment variables.
 - `configs/site_example.json`: schema example only. Replace placeholder camera/room names and transition times with a measured, verified site layout.
 - `configs/custom_bytetrack.yaml`: the project's one shared ByteTrack configuration, used by production tracking and diagnostics.
+- `configs/custom_botsort.yaml`: separate BoT-SORT webcam diagnostic config; it uses YOLO11n generic detector embeddings, not person-ReID-trained features.
 
 Do not use the example topology as a real building map. See [API contract](docs/api/api_contract.md) and [Troubleshooting](docs/guides/troubleshooting.md).
 
@@ -173,9 +174,18 @@ From the repository root, install `requirements.txt`, then run the verified suit
 
 `pytest.ini` limits default collection to `tests/`. `tools/` contains manual diagnostics and is not part of the automated suite. To run the real-video tracker diagnostic explicitly, use `.\.venv\Scripts\python.exe tools\run_tracker_integration.py` from the repository root; local video and model weights are required.
 
+For repeatable operational detection metrics and same-frame tracker comparison, run:
+
+```powershell
+.\.venv\Scripts\python.exe tools\person1_detection_evaluation.py --max-frames 300 --device auto
+.\.venv\Scripts\python.exe tools\compare_trackers.py --max-frames 300 --device auto
+```
+
+The tools write timestamped results under `outputs/person1/detection/` and `outputs/person1/tracking/`. The comparison feeds identical YOLO detections to both trackers. These are operational/observable results only; bundled GT lacks image boxes and identity labels, so no precision/recall, IDF1, or HOTA is reported. See [Person 1 validation and manual test guide](docs/PERSON_1_VALIDATION_REPORT.md).
+
 ## 20. Validation Results
 
-The latest recorded full test run passed **57 tests**. The exact command above was run during this restructuring task; final results are recorded in [Validation](docs/operations/validation.md). A prior HallWide YOLO/ByteTrack run processed 1,500 frames and measured inference-only throughput; it is not end-to-end multi-camera FPS or an accuracy score. Historical V1 checks are retained in [Validation V1](docs/operations/validation_v1.md).
+The Person 1 engineering audit ran **65 tests** with `.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --basetemp .pytest_tmp_person1_final2`; current detailed evidence is in [Person 1 validation](docs/PERSON_1_VALIDATION_REPORT.md). Historical validation records are in [Validation](docs/operations/validation.md) and [Validation V1](docs/operations/validation_v1.md). Video FPS and tracking IDs are not accuracy measurements.
 
 ## 21. Known Limitations
 

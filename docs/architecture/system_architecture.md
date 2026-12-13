@@ -2,7 +2,7 @@
 
 ## Current boundary
 
-`citic_core.py` remains the offline analytics and tracking compatibility module. `YoloTracker` owns a YOLO predictor and an independent Ultralytics `BYTETracker`; its public result remains `{"id": int, "box": [x1, y1, x2, y2], "conf": float}`. The live bridge in `live_bridge.py` remains the command-line entry point and still writes version 1 `bridge_status.json` and `events.sqlite3`.
+`citic_core.py` remains the offline analytics and tracking compatibility module. `YoloTracker` holds the detector model and an independent Ultralytics `BYTETracker`; offline and live orchestrators share one detector model across their serial per-camera processing while retaining a separate ByteTrack for each camera. Its public result remains `{"id": int, "box": [x1, y1, x2, y2], "conf": float}`. The live bridge in `live_bridge.py` remains the command-line entry point and still writes version 1 `bridge_status.json` and `events.sqlite3`.
 
 Live capture is implemented in `video_processing.capture`. Each configured source has one `CameraCaptureWorker`, one bounded queue, and one capture thread. The worker only captures and timestamps frames. The bridge consumes each camera queue in turn and calls that camera's tracker serially, so a single camera never has concurrent tracker consumers.
 

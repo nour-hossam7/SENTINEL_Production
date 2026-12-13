@@ -16,6 +16,8 @@ from typing import Callable, Optional
 
 import cv2
 
+MAX_COVERAGE_GAPS = 200
+
 
 @dataclass(frozen=True)
 class FramePacket:
@@ -161,6 +163,8 @@ class CameraCaptureWorker:
                     "duration_seconds": round(ended_mono - self._gap_started_mono, 3),
                     "stream_epoch": self._epoch,
                 })
+                if len(self._gaps) > MAX_COVERAGE_GAPS:
+                    del self._gaps[:-MAX_COVERAGE_GAPS]
                 self._gap_started_mono = None
                 self._gap_started_wall = None
 

@@ -5,6 +5,7 @@ import sys
 import cv2
 import numpy as np
 import pytest
+import citic_core
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from citic_core import (Settings, discover_dataset, inspect_dataset, read_gt, feature_similarity,
@@ -86,6 +87,39 @@ def test_full_pipeline_with_mock_tracker(tmp_path):
     assert zip_run(run).startswith(b'PK')
     assert b'PK'==zip_run(run,include_videos=True)[:2]
     assert 'feature' not in json.loads((run/'observations.json').read_text())[0]
+
+
+def test_run_analysis_shares_detector_model_but_keeps_trackers_independent(tmp_path, monkeypatch):
+    root=tmp_path/'dataset';capture=root/'capture1';capture.mkdir(parents=True)
+    _video(capture/'HallWide.mp4',frames=12)
+    _video(capture/'PF.mp4',color=(40,90,200),frames=12)
+    created=[]
+
+    class FakeYoloTracker:
+        detector_loads=0
+
+        def __init__(self,_cfg,shared_model=None):
+            if shared_model is None:
+                type(self).detector_loads+=1
+                shared_model=object()
+            self.model=shared_model
+            self.tracker=object()
+            created.append(self)
+
+        def __call__(self,_frame):
+            return []
+
+    monkeypatch.setattr(citic_core,'YoloTracker',FakeYoloTracker)
+    run_analysis(
+        root,'capture1',['HallWide','PF'],
+        Settings(start_sec=0,duration_sec=1,stride=1,appearance_backend='hsv'),
+        tmp_path/'runs',
+    )
+
+    assert FakeYoloTracker.detector_loads==1
+    assert len(created)==2
+    assert created[0].model is created[1].model
+    assert created[0].tracker is not created[1].tracker
 
 
 def test_ambiguity_rejected():

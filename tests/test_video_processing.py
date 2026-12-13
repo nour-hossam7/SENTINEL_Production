@@ -242,6 +242,29 @@ def test_health_reports_active_and_completed_outage_without_negative_metrics():
     assert completed['failed_reads'] == 0  # stopping a blocked read is not a stream failure
 
 
+def test_completed_capture_gap_history_is_bounded():
+    worker = CameraCaptureWorker('A', 'unused-source')
+    for index in range(205):
+        worker._gap_started_wall = float(index)
+        worker._gap_started_mono = time.monotonic()
+        worker._end_gap()
+
+    gaps = worker.health()['coverage_gaps']
+    assert len(gaps) == 200
+    assert gaps[0]['start_timestamp'] == 5.0
+
+
+def test_bridge_coverage_gap_history_is_bounded():
+    from live_bridge import _append_coverage_gap
+
+    gaps = []
+    for index in range(205):
+        _append_coverage_gap(gaps, {'index': index})
+
+    assert len(gaps) == 200
+    assert gaps[0]['index'] == 5
+
+
 def test_slow_camera_does_not_block_other_camera_or_file_eof(tmp_path):
     file_b = tmp_path / 'B.mp4'
     file_b.touch()

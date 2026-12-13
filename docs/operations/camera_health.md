@@ -26,4 +26,6 @@
 
 Capture and inference FPS are operational indicators. They say nothing about object detection quality, track identity correctness, or cross-camera matching accuracy.
 
+Capture workers retain at most the latest 200 completed outage records in memory. The bridge likewise keeps the latest 200 processed frame-index gaps; each published health snapshot includes at most 200 combined coverage records. This bounds health-history memory during long runs. Older gap details are not retained in the status history, while aggregate counters and the SQLite event log remain separate.
+
 Capture FPS uses a rolling set of recent monotonic arrival times and is reset on a new epoch. Processing FPS uses recent bridge frame completion times and is also reset on epoch changes. Both require at least two timestamps. Queue utilization is clamped to `[0, 1]`. Wall-clock timestamps are reserved for externally persisted event times; age, latency, uptime, and outage duration use monotonic time.

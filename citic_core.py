@@ -249,7 +249,7 @@ class YoloTracker:
     Create one instance per camera and recreate it after reconnecting.
     """
 
-    def __init__(self, cfg: Settings):
+    def __init__(self, cfg: Settings, shared_model=None):
         from types import SimpleNamespace
 
         try:
@@ -340,7 +340,9 @@ class YoloTracker:
                 raise ValueError(f"CUDA device {device_index} is unavailable; this host has {torch.cuda.device_count()} CUDA device(s).")
             self.device = device_index
 
-        self.model = YOLO(str(model_path))
+        # Orchestrators process cameras serially and may share the expensive
+        # detector object while keeping a separate ByteTrack per camera.
+        self.model = shared_model if shared_model is not None else YOLO(str(model_path))
 
         # Ultralytics BYTETracker reads its settings from this namespace.
         self._byte_tracker_class = BYTETracker
@@ -811,6 +813,7 @@ def run_analysis(dataset_root: str | Path, capture: str, cameras: list[str], cfg
         extractor=None
     else:raise ValueError('Unsupported appearance backend')
     zones=cfg.zones or []
+    shared_detector_model=None
     for cam_index,cam_name in enumerate(cameras):
         path=Path(entry['videos'][cam_name]);info=safe_video_info(path)
         begin_frame=max(0,int(round(cfg.start_sec*info['fps'])))
@@ -819,7 +822,12 @@ def run_analysis(dataset_root: str | Path, capture: str, cameras: list[str], cfg
             raise ValueError(f'{cam_name}: start time {cfg.start_sec:.2f}s is beyond video length {info["duration"]:.2f}s')
         cap=cv2.VideoCapture(str(path))
         if begin_frame>0:cap.set(cv2.CAP_PROP_POS_FRAMES,begin_frame)
-        tracker=tracker_factory(cam_name,cfg) if tracker_factory else YoloTracker(cfg)
+        if tracker_factory:
+            tracker=tracker_factory(cam_name,cfg)
+        else:
+            tracker=YoloTracker(cfg,shared_model=shared_detector_model)
+            if shared_detector_model is None:
+                shared_detector_model=tracker.model
         processed=0; unique_ids=set();last_crowd=-float('inf');inside_since={};reported=set()
         current=begin_frame
         writer=None
