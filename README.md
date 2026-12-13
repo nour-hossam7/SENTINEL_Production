@@ -179,9 +179,11 @@ For repeatable operational detection metrics and same-frame tracker comparison, 
 ```powershell
 .\.venv\Scripts\python.exe tools\person1_detection_evaluation.py --max-frames 300 --device auto
 .\.venv\Scripts\python.exe tools\compare_trackers.py --max-frames 300 --device auto
+.\.venv\Scripts\python.exe tools\inspect_raw_detections.py --video data\CITIC\capture1\PF.mp4 --device cpu
+.\.venv\Scripts\python.exe tools\inspect_raw_detections.py --video data\CITIC\capture1\Showroom.mp4 --device cpu
 ```
 
-The tools write timestamped results under `outputs/person1/detection/` and `outputs/person1/tracking/`. The comparison feeds identical YOLO detections to both trackers. These are operational/observable results only; bundled GT lacks image boxes and identity labels, so no precision/recall, IDF1, or HOTA is reported. See [Person 1 validation and manual test guide](docs/PERSON_1_VALIDATION_REPORT.md).
+The evaluation tools write timestamped results under `outputs/person1/detection/` and `outputs/person1/tracking/`. The raw detection inspector writes annotated frames and a detection CSV to a video-specific subdirectory under `outputs/raw_detection_inspection/`. The tracker comparison feeds identical YOLO detections to both trackers. These are operational/observable results only; bundled GT lacks image boxes and identity labels, so no precision/recall, IDF1, or HOTA is reported. See [Person 1 validation and manual test guide](docs/PERSON_1_VALIDATION_REPORT.md).
 
 ## 20. Validation Results
 

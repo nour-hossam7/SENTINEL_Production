@@ -39,7 +39,9 @@ def percentile(values: list[float], fraction: float) -> float | None:
     return float(np.percentile(values, fraction)) if values else None
 
 
-def evaluate(videos: list[Path], max_frames: int, stride: int, device: str) -> Path:
+def evaluate(
+    videos: list[Path], max_frames: int, stride: int, device: str, start_frame: int = 1
+) -> Path:
     from ultralytics import YOLO
 
     if not MODEL.is_file():
@@ -49,6 +51,8 @@ def evaluate(videos: list[Path], max_frames: int, stride: int, device: str) -> P
             raise FileNotFoundError(f"Input video not found: {video}")
     if max_frames < 0 or stride < 1:
         raise ValueError("max_frames must be nonnegative and stride must be positive.")
+    if start_frame < 1:
+        raise ValueError("start_frame must be a 1-based positive frame number.")
 
     selected_device = choose_device(device)
     model = YOLO(str(MODEL))  # A local file is checked first; no implicit model download.
@@ -74,11 +78,21 @@ def evaluate(videos: list[Path], max_frames: int, stride: int, device: str) -> P
                 cap.release()
                 raise RuntimeError(f"Could not open input video: {video}")
             source_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-            frame_index = 0
+            source_frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if start_frame > source_frame_count:
+                cap.release()
+                raise ValueError(
+                    f"start_frame {start_frame} exceeds video frame count "
+                    f"{source_frame_count}: {video}"
+                )
+            cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame - 1)
+            frame_index = start_frame - 1
             video_frames = 0
             video_detections = 0
             video_inference = 0.0
             confidences: list[float] = []
+            first_processed_frame: int | None = None
+            last_processed_frame: int | None = None
             try:
                 while max_frames == 0 or video_frames < max_frames:
                     ok, frame = cap.read()
@@ -86,7 +100,7 @@ def evaluate(videos: list[Path], max_frames: int, stride: int, device: str) -> P
                         break
                     current_index = frame_index
                     frame_index += 1
-                    if current_index % stride:
+                    if (current_index - (start_frame - 1)) % stride:
                         continue
                     started = time.perf_counter()
                     result = model.predict(
@@ -106,6 +120,10 @@ def evaluate(videos: list[Path], max_frames: int, stride: int, device: str) -> P
                         "mean_confidence": round(statistics.mean(scores), 5) if scores else None,
                         "inference_sec": round(elapsed, 6),
                     })
+                    actual_frame_number = current_index + 1
+                    if first_processed_frame is None:
+                        first_processed_frame = actual_frame_number
+                    last_processed_frame = actual_frame_number
                     confidences.extend(float(score) for score in scores)
                     video_frames += 1
                     video_detections += count
@@ -117,6 +135,9 @@ def evaluate(videos: list[Path], max_frames: int, stride: int, device: str) -> P
                 cap.release()
             rows.append({
                 "video": str(video.relative_to(ROOT)) if video.is_relative_to(ROOT) else str(video),
+                "start_frame": start_frame,
+                "first_processed_frame": first_processed_frame,
+                "last_processed_frame": last_processed_frame,
                 "processed_frames": video_frames,
                 "person_detections": video_detections,
                 "detections_per_frame": video_detections / video_frames if video_frames else None,
@@ -137,6 +158,15 @@ def evaluate(videos: list[Path], max_frames: int, stride: int, device: str) -> P
         "class_ids": [0],
         "confidence_threshold": 0.25,
         "image_size": 640,
+        "start_frame": start_frame,
+        "first_processed_frame": min(
+            (row["first_processed_frame"] for row in rows if row["first_processed_frame"] is not None),
+            default=None,
+        ),
+        "last_processed_frame": max(
+            (row["last_processed_frame"] for row in rows if row["last_processed_frame"] is not None),
+            default=None,
+        ),
         "stride": stride,
         "max_frames_per_video": max_frames,
         "processed_frames": total_frames,
@@ -163,17 +193,23 @@ def evaluate(videos: list[Path], max_frames: int, stride: int, device: str) -> P
     return summary_path
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--video", action="append", type=Path, help="Approved local video; repeat to add sources.")
     parser.add_argument("--max-frames", type=int, default=300, help="Sampled frames per video; 0 processes to EOF.")
     parser.add_argument("--stride", type=int, default=1, help="Process every Nth decoded frame.")
+    parser.add_argument("--start-frame", type=int, default=1, help="1-based first video frame to sample from.")
     parser.add_argument("--device", choices=("auto", "cpu", "0"), default="auto")
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
     args = parser.parse_args()
     inputs = [p if p.is_absolute() else (Path.cwd() / p).resolve() for p in args.video] if args.video else DEFAULT_VIDEOS
     if not inputs:
         raise FileNotFoundError("No default capture1 MP4 videos were found; pass --video.")
-    evaluate(inputs, args.max_frames, args.stride, args.device)
+    evaluate(inputs, args.max_frames, args.stride, args.device, args.start_frame)
 
 
 if __name__ == "__main__":
