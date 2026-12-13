@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import os
 import math
 import queue
+import re
 import threading
 import time
 from typing import Callable, Optional
@@ -101,6 +102,11 @@ class CameraCaptureWorker:
         self._finished = False
         self._started_at: Optional[float] = None
         self._read_timeout_supported = False
+        self._capture_backend_name: Optional[str] = None
+        self._timeout_parameters_requested = False
+        self._timeout_constructor_accepted: Optional[bool] = None
+        self._timeout_behavior_verified = False
+        self._timeout_backend_support_documented: Optional[bool] = None
         self._pending_reconnection = False
 
     def start(self) -> "CameraCaptureWorker":
@@ -125,13 +131,31 @@ class CameraCaptureWorker:
             if open_timeout is not None:
                 params.extend((open_timeout, self.read_timeout_ms))
             params.extend((prop, self.read_timeout_ms))
+            with self._lock:
+                self._timeout_parameters_requested = bool(params)
+                self._timeout_constructor_accepted = None
+                self._read_timeout_supported = False
             try:
                 cap = self.capture_factory(self.source, cv2.CAP_ANY, params)
-                self._read_timeout_supported = bool(cap.isOpened() and cap.get(prop) > 0)
+                if cap is not None and cap.isOpened():
+                    with self._lock:
+                        # This records that the parameterized constructor returned an
+                        # opened capture. It does not prove that the backend enforced
+                        # either timeout.
+                        self._timeout_constructor_accepted = True
+                    try:
+                        property_value = cap.get(prop)
+                    except Exception:
+                        property_value = 0
+                    with self._lock:
+                        # Legacy compatibility field: property readback only.
+                        self._read_timeout_supported = property_value > 0
+                elif cap is not None:
+                    cap.release()
+                    cap = None
             except (TypeError, cv2.error):
-                cap = None
-            if cap is not None and not cap.isOpened():
-                cap.release()
+                with self._lock:
+                    self._timeout_constructor_accepted = False
                 cap = None
         if cap is None:
             cap = self.capture_factory(self.source)
@@ -139,7 +163,29 @@ class CameraCaptureWorker:
             if cap is not None:
                 cap.release()
             return None
+        backend_name = self._safe_backend_name(cap)
+        with self._lock:
+            self._capture_backend_name = backend_name
+            self._timeout_backend_support_documented = (
+                backend_name.upper() in {"FFMPEG", "GSTREAMER"}
+                if backend_name is not None else None
+            )
         return cap
+
+    @staticmethod
+    def _safe_backend_name(capture) -> Optional[str]:
+        """Read a backend label without exposing arbitrary backend text."""
+        try:
+            getter = getattr(capture, "getBackendName", None)
+            name = getter() if callable(getter) else None
+        except Exception:
+            return None
+        if not isinstance(name, str):
+            return None
+        name = name.strip()
+        if not name or len(name) > 32 or re.fullmatch(r"[A-Za-z][A-Za-z0-9_/-]*", name) is None:
+            return None
+        return name
 
     def _set_status(self, status: str):
         with self._lock:
@@ -421,6 +467,20 @@ class CameraCaptureWorker:
                 "uptime_seconds": round(max(0.0, online_total), 3),
                 "last_error": self._last_error,
                 "read_timeout_supported": self._read_timeout_supported,
+                "capture_backend_name": self._capture_backend_name,
+                "capture_backend_introspection_available": self._capture_backend_name is not None,
+                "capture_backend_preference": "CAP_ANY",
+                "timeout_parameters_requested": self._timeout_parameters_requested,
+                "timeout_constructor_accepted": self._timeout_constructor_accepted,
+                "timeout_behavior_verified": self._timeout_behavior_verified,
+                "timeout_backend_support_documented": self._timeout_backend_support_documented,
+                "timeout_guarantee": (
+                    "not_requested" if not self._timeout_parameters_requested else
+                    "unknown_backend_unverified" if self._capture_backend_name is None else
+                    "backend_not_documented_for_timeouts"
+                    if self._timeout_backend_support_documented is False else
+                    "unverified_cap_any"
+                ),
                 "coverage_gaps": gaps,
                 "is_file_source": self._file_source,
             }

@@ -9,8 +9,10 @@ import argparse
 import json
 import math
 import os
+import queue
 from pathlib import Path
 import sqlite3
+import threading
 import time
 from typing import Callable
 
@@ -19,6 +21,7 @@ import cv2
 from citic_core import Settings, YoloTracker, ReIDOnnx, ResNet18Features, hsv_feature, summarize_tracklets, link_tracks
 from site_security import load_site, room_events, predict_next_cameras
 from video_processing import CameraManager
+from video_processing.processing import CameraProcessingWorker, FrameBudget
 
 MAX_COVERAGE_GAPS = 200
 
@@ -127,14 +130,9 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
     cfg = Settings(**{k:v for k,v in opts.items() if k in Settings.__dataclass_fields__})
     cfg.site_config_path = conf.get('site_config_path')
     site=load_site(cfg.site_config_path,[x['name'] for x in conf['sources']]) if cfg.site_config_path else None
-    if cfg.appearance_backend == 'onnx':
-        if not cfg.reid_onnx:raise ValueError('Set analysis.reid_onnx for ONNX mode')
-        extractor = ReIDOnnx(cfg.reid_onnx)
-    elif cfg.appearance_backend == 'resnet18':
-        extractor = ResNet18Features(cfg.device)
-    elif cfg.appearance_backend == 'hsv':
-        extractor = None
-    else:
+    if cfg.appearance_backend == 'onnx' and not cfg.reid_onnx:
+        raise ValueError('Set analysis.reid_onnx for ONNX mode')
+    if cfg.appearance_backend not in {'onnx', 'resnet18', 'hsv'}:
         raise ValueError('Unknown appearance backend')
     out = Path(output_dir or conf.get('output_dir','live_output')).resolve()
     out.mkdir(parents=True,exist_ok=True)
@@ -144,18 +142,35 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
     db.execute('CREATE TABLE IF NOT EXISTS event_log (key TEXT PRIMARY KEY, event_type TEXT NOT NULL, timestamp REAL, camera TEXT, details_json TEXT NOT NULL)')
     db.commit()
     streams = {}
-    trackers = {}
+    pipelines = {}
     resolved_sources = {}
-    shared_detector_model = None
+    camera_models = {}
+    camera_extractors = {}
+    model_init_lock = threading.Lock()
 
     def create_tracker(camera_id):
-        nonlocal shared_detector_model
         if tracker_factory:
-            return tracker_factory(camera_id, cfg)
-        tracker = YoloTracker(cfg, shared_model=shared_detector_model)
-        if shared_detector_model is None:
-            shared_detector_model = tracker.model
-        return tracker
+            with model_init_lock:
+                return tracker_factory(camera_id, cfg)
+        # A tracker is recreated per camera/epoch, but its detector model stays
+        # camera-local and is reused. The lock also serializes late retries.
+        with model_init_lock:
+            tracker = YoloTracker(cfg, shared_model=camera_models.get(camera_id))
+            camera_models.setdefault(camera_id, tracker.model)
+            return tracker
+
+    def create_extractor(camera_id):
+        if cfg.appearance_backend == 'hsv':
+            return None
+        with model_init_lock:
+            if camera_id in camera_extractors:
+                return camera_extractors[camera_id]
+            if cfg.appearance_backend == 'onnx':
+                extractor = ReIDOnnx(cfg.reid_onnx)
+            else:
+                extractor = ResNet18Features(cfg.device)
+            camera_extractors[camera_id] = extractor
+            return extractor
 
     for source in conf['sources']:
         name = source['name']
@@ -166,14 +181,27 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
             'epoch': 0, 'processed_times': [], 'last_frame_index': None,
             'last_packet_timestamp': None, 'last_packet_monotonic': None,
             'processing_latency_seconds': None, 'last_error': None,
+            'detector_metrics': None,
         }
-        # Every camera owns an independent tracker and capture queue. An
-        # initialization failure stays attached to this camera's health row.
+        pipelines[name] = {
+            'tracker': None, 'extractor': None, 'epoch': 0,
+            'tracker_initialization_error': None,
+            'extractor_initialization_error': None,
+            'detector_metrics': None,
+        }
+        # Model-backed resources are initialized sequentially, but each camera
+        # receives its own detector, tracker, and feature extractor.
         try:
-            trackers[name] = create_tracker(name)
+            pipelines[name]['tracker'] = create_tracker(name)
         except Exception as exc:
-            trackers[name] = None
             streams[name]['last_error'] = f"tracker initialization failed: {type(exc).__name__}"
+            pipelines[name]['tracker_initialization_error'] = streams[name]['last_error']
+            streams[name]['errors'] += 1
+        try:
+            pipelines[name]['extractor'] = create_extractor(name)
+        except Exception as exc:
+            streams[name]['last_error'] = f"feature extractor initialization failed: {type(exc).__name__}"
+            pipelines[name]['extractor_initialization_error'] = streams[name]['last_error']
             streams[name]['errors'] += 1
     observations = []
     last_report = 0
@@ -198,6 +226,11 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
     last_health_write = 0.0
     last_analytics = {'tracklets': 0, 'linked_pairs': 0, 'recent_events': [], 'possible_next_cameras': []}
     worker_shutdown = None
+    processing_worker_shutdown = None
+    result_capacity = int(ingest.get('queue_capacity', 4))
+    frame_budget = FrameBudget(max_frames)
+    processors = {}
+    processor_failure_handled = set()
 
     def health_snapshot():
         result = manager.health()
@@ -211,8 +244,7 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
             pts = state['processed_times']
             metrics['processing_fps'] = round((len(pts) - 1) / (pts[-1] - pts[0]), 3) if len(pts) >= 2 and pts[-1] > pts[0] else None
             metrics['processing_latency_seconds'] = state['processing_latency_seconds']
-            tracker_metrics = getattr(trackers[camera], 'get_performance_statistics', None)
-            metrics['detector'] = tracker_metrics() if callable(tracker_metrics) else {
+            metrics['detector'] = state['detector_metrics'] or {
                 'inference_calls': state['frames'],
                 'inference_failures': None,
                 'tracking_failures': None,
@@ -220,6 +252,18 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
                 'inference_fps': None,
                 'metrics_available': False,
             }
+            processor = processors.get(camera)
+            processor_health = processor.health() if processor is not None else {
+                'status': 'error', 'thread_alive': False, 'errors': 0,
+                'last_error': 'processing worker unavailable',
+                'result_queue_size': 0, 'result_queue_capacity': result_capacity,
+            }
+            metrics['processing_worker_status'] = processor_health['status']
+            metrics['processing_worker_stopped'] = not processor_health['thread_alive']
+            metrics['processing_worker_errors'] = processor_health['errors']
+            metrics['processing_worker_last_error'] = processor_health['last_error']
+            metrics['processing_result_queue_size'] = processor_health['result_queue_size']
+            metrics['processing_result_queue_capacity'] = processor_health['result_queue_capacity']
             if state['last_error']:
                 metrics['last_error'] = state['last_error']
         return result
@@ -259,6 +303,7 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
             'version': 1, 'run_id': run_id, 'updated_unix': time.time(),
             'processed_frames': count, 'cameras': camera_health,
             'capture_workers_stopped': worker_shutdown,
+            'processing_workers_stopped': processing_worker_shutdown,
             'global_ids_provisional': True, **last_analytics,
             'coverage_gaps': all_gaps[-200:],
             'limitations': [
@@ -270,143 +315,282 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
         }
         _atomic_json(out / 'bridge_status.json', payload)
 
+    def process_camera_packet(packet, pipeline, camera_id):
+        errors = 0
+        last_error = (
+            pipeline.get('tracker_initialization_error')
+            or pipeline.get('extractor_initialization_error')
+        )
+        clear_error = False
+        if pipeline['epoch'] and pipeline['epoch'] != packet.stream_epoch:
+            try:
+                pipeline['tracker'] = create_tracker(camera_id)
+                pipeline['tracker_initialization_error'] = None
+                last_error = pipeline.get('extractor_initialization_error')
+            except Exception as exc:
+                pipeline['tracker'] = None
+                pipeline['tracker_initialization_error'] = f"tracker reset failed: {type(exc).__name__}"
+                errors += 1
+                last_error = pipeline['tracker_initialization_error']
+        pipeline['epoch'] = packet.stream_epoch
+
+        frame = packet.frame
+        detections = []
+        try:
+            if pipeline['tracker'] is None:
+                pipeline['tracker'] = create_tracker(camera_id)
+                pipeline['tracker_initialization_error'] = None
+            detections = pipeline['tracker'](frame)
+            last_error = pipeline.get('extractor_initialization_error')
+            clear_error = last_error is None
+        except Exception as exc:
+            errors += 1
+            last_error = f"inference failed: {type(exc).__name__}"
+            failed_tracker = pipeline['tracker']
+            detections = []
+            if getattr(failed_tracker, 'last_failure_stage', None) == 'inference':
+                recover = getattr(failed_tracker, 'recover_after_inference_failure', None)
+                if callable(recover):
+                    try:
+                        recover(frame)
+                    except Exception as recovery_exc:
+                        pipeline['tracker'] = None
+                        last_error = (
+                            f"inference failed: {type(exc).__name__}; "
+                            f"tracker recovery failed: {type(recovery_exc).__name__}"
+                        )
+                else:
+                    pipeline['tracker'] = None
+            else:
+                pipeline['tracker'] = None
+
+        observations_for_frame = []
+        try:
+            height, width = frame.shape[:2]
+            for detection in detections:
+                x1, y1, x2, y2 = (int(x) for x in detection['box'])
+                x1, x2 = max(0, x1), min(width, x2)
+                y1, y2 = max(0, y1), min(height, y2)
+                if x2 - x1 < 12 or y2 - y1 < 24:
+                    continue
+                extractor = pipeline['extractor']
+                if extractor is None and cfg.appearance_backend != 'hsv':
+                    extractor = create_extractor(camera_id)
+                    pipeline['extractor'] = extractor
+                    pipeline['extractor_initialization_error'] = None
+                    last_error = pipeline.get('tracker_initialization_error')
+                    clear_error = last_error is None
+                feature = extractor(frame, [x1, y1, x2, y2]) if extractor else hsv_feature(
+                    frame, [x1, y1, x2, y2]
+                )
+                key = f"{camera_id}:E{packet.stream_epoch}:L{int(detection['id'])}"
+                observations_for_frame.append({
+                    'key': key, 'camera': camera_id,
+                    'local_id': int(detection['id']), 'frame': packet.frame_index,
+                    'time': packet.capture_timestamp,
+                    'conf': float(detection.get('conf', 1)), 'feature': feature,
+                    'world': None, 'box': [x1, y1, x2, y2],
+                })
+                if save_preview:
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), (42, 215, 85), 2)
+                    cv2.putText(frame, f"Local L{detection['id']}",
+                                (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX,
+                                .5, (255, 255, 255), 1)
+            if save_preview:
+                preview = out / 'previews' / f'{camera_id}.jpg'
+                temp = preview.with_suffix('.tmp.jpg')
+                cv2.imwrite(str(temp), frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                temp.replace(preview)
+        except Exception as exc:
+            errors += 1
+            last_error = f"frame postprocessing failed: {type(exc).__name__}"
+
+        tracker_metrics = getattr(pipeline['tracker'], 'get_performance_statistics', None)
+        try:
+            pipeline['detector_metrics'] = tracker_metrics() if callable(tracker_metrics) else None
+        except Exception:
+            pipeline['detector_metrics'] = None
+        return {
+            'observations': observations_for_frame,
+            'error_count': errors,
+            'last_error': last_error,
+            'clear_error': clear_error and not last_error,
+            'detector_metrics': pipeline['detector_metrics'],
+        }
+
+    def input_finished(camera_id):
+        worker = manager.workers[camera_id]
+        return worker.health()['status'] in {'finished', 'stopped', 'error'} and worker.empty()
+
+    def create_processor(camera_id):
+        return CameraProcessingWorker(
+            camera_id,
+            get_packet=lambda camera_id=camera_id: manager.get_frame(camera_id),
+            input_finished=lambda camera_id=camera_id: input_finished(camera_id),
+            process_packet=lambda packet, context, camera_id=camera_id:
+                process_camera_packet(packet, context, camera_id),
+            context=pipelines[camera_id],
+            result_queue_capacity=result_capacity,
+            stride=max(1, cfg.stride),
+            frame_budget=frame_budget,
+        )
+
+    def apply_result(result, *, allow_publish=True):
+        nonlocal count, last_report
+        camera_id = result.camera_id
+        state = streams[camera_id]
+        epoch = result.stream_epoch
+        epoch_changed = state['epoch'] != epoch
+        if state['epoch'] and epoch_changed:
+            state['last_frame_index'] = None
+            state['last_seen'] = None
+            state['processed_times'].clear()
+            state['last_packet_timestamp'] = None
+            state['last_packet_monotonic'] = None
+        state['epoch'] = epoch
+        previous_frame = 0 if epoch_changed else (state['last_frame_index'] or 0)
+        if result.frame_index > previous_frame + 1:
+            missing = result.frame_index - previous_frame - 1
+            _append_coverage_gap(coverage_gaps, {
+                'camera_id': camera_id, 'type': 'frame_index_gap',
+                'start_timestamp': state['last_packet_timestamp'],
+                'end_timestamp': result.capture_timestamp,
+                'duration_seconds': round(max(
+                    0.0, result.arrival_monotonic - state['last_packet_monotonic']
+                ), 3) if state['last_packet_monotonic'] is not None else None,
+                'previous_frame_index': previous_frame,
+                'current_frame_index': result.frame_index,
+                'missing_frames': missing, 'stream_epoch': epoch,
+            })
+        state['last_frame_index'] = result.frame_index
+        state['last_packet_timestamp'] = result.capture_timestamp
+        state['last_packet_monotonic'] = result.arrival_monotonic
+        if not result.selected_for_processing:
+            return
+
+        count += 1
+        state['frames'] += 1
+        state['last_seen'] = result.capture_timestamp
+        state['errors'] += result.error_count
+        if result.last_error:
+            state['last_error'] = result.last_error
+        elif result.clear_error:
+            state['last_error'] = None
+        if result.detector_metrics is not None:
+            state['detector_metrics'] = result.detector_metrics
+        observations.extend(result.observations)
+        state['processing_latency_seconds'] = result.processing_latency_seconds
+        if result.processing_finished_monotonic is not None:
+            state['processed_times'].append(result.processing_finished_monotonic)
+            state['processed_times'] = state['processed_times'][-30:]
+        if allow_publish and count - last_report >= report_every:
+            publish_status()
+            last_report = count
+
+    def drain_results(*, allow_publish=True, drain_all=False):
+        found_any = False
+        while True:
+            found_this_pass = False
+            # One result per camera per pass prevents a busy camera monopolizing
+            # the coordinator while preserving each result queue's FIFO order.
+            for processor in processors.values():
+                if processor is None:
+                    continue
+                try:
+                    result = processor.result_queue.get_nowait()
+                except queue.Empty:
+                    continue
+                apply_result(result, allow_publish=allow_publish)
+                found_this_pass = True
+            found_any = found_any or found_this_pass
+            if not drain_all or not found_this_pass:
+                break
+        if len(observations) > max_observations:
+            del observations[:-max_observations]
+        return found_any
+
+    def stop_failed_processor_camera(camera_id):
+        if camera_id in processor_failure_handled:
+            return
+        processor_failure_handled.add(camera_id)
+        state = streams[camera_id]
+        worker_health = processors[camera_id].health()
+        if state['last_error'] is None:
+            state['last_error'] = worker_health['last_error'] or 'processing worker failed'
+        state['errors'] += 1
+        manager.workers[camera_id].stop()
+        while manager.get_frame(camera_id) is not None:
+            pass
+
     try:
         manager.start()
-        while max_frames <= 0 or count < max_frames:
-            processed_any = False
-            for cam, state in streams.items():
-                packet = manager.get_frame(cam)
-                if packet is None:
-                    continue
-                processed_any = True
-                epoch = packet.stream_epoch
-                epoch_changed = state['epoch'] != epoch
-                if state['epoch'] and epoch_changed:
-                    # A new stream generation invalidates queued frames and local IDs.
-                    state['last_frame_index'] = None
-                    state['last_seen'] = None
-                    state['processed_times'].clear()
-                    state['last_packet_timestamp'] = None
-                    state['last_packet_monotonic'] = None
-                    try:
-                        trackers[cam] = create_tracker(cam)
-                    except Exception as exc:
-                        trackers[cam] = None
-                        state['errors'] += 1
-                        state['last_error'] = f"tracker reset failed: {type(exc).__name__}"
-                state['epoch'] = epoch
-                previous_frame = 0 if epoch_changed else (state['last_frame_index'] or 0)
-                if packet.frame_index > previous_frame + 1:
-                    missing = packet.frame_index - previous_frame - 1
-                    _append_coverage_gap(coverage_gaps, {
-                        'camera_id': cam, 'type': 'frame_index_gap',
-                        'start_timestamp': state['last_packet_timestamp'], 'end_timestamp': packet.capture_timestamp,
-                        'duration_seconds': round(max(0.0, packet.arrival_monotonic - state['last_packet_monotonic']), 3)
-                        if state['last_packet_monotonic'] is not None else None,
-                        'previous_frame_index': previous_frame,
-                        'current_frame_index': packet.frame_index,
-                        'missing_frames': missing, 'stream_epoch': epoch,
-                    })
-                state['last_frame_index'] = packet.frame_index
-                state['last_packet_timestamp'] = packet.capture_timestamp
-                state['last_packet_monotonic'] = packet.arrival_monotonic
-                if (packet.frame_index - 1) % max(1, cfg.stride):
-                    continue
-                if state['frames'] >= max_frames > 0:
-                    break
-                count += 1
-                state['frames'] += 1
-                # Persisted event time is wall clock; source media position is a
-                # separate FramePacket field and must not replace event time.
-                now = packet.capture_timestamp
-                state['last_seen'] = packet.capture_timestamp
-                frame = packet.frame
-                try:
-                    if trackers[cam] is None:
-                        trackers[cam] = create_tracker(cam)
-                    detections = trackers[cam](frame)
-                    state['last_error'] = None
-                except Exception as exc:
-                    state['errors'] += 1
-                    # Third-party exception text may include credentialed URLs.
-                    state['last_error'] = f"inference failed: {type(exc).__name__}"
-                    detections = []
-                    failed_tracker = trackers[cam]
-                    if getattr(failed_tracker, 'last_failure_stage', None) == 'inference':
-                        recover = getattr(failed_tracker, 'recover_after_inference_failure', None)
-                        if callable(recover):
-                            try:
-                                recover(frame)
-                            except Exception as recovery_exc:
-                                # A failed empty update cannot safely preserve
-                                # tracker state. Recreate this camera's tracker
-                                # on its next frame; other cameras are untouched.
-                                trackers[cam] = None
-                                state['last_error'] = (
-                                    f"inference failed: {type(exc).__name__}; "
-                                    f"tracker recovery failed: {type(recovery_exc).__name__}"
-                                )
-                        else:
-                            # Generic tracker callables have no empty-frame API.
-                            # Reset only this camera rather than keep stale IDs.
-                            trackers[cam] = None
-                    else:
-                        # Unknown or tracking-stage failures may have partially
-                        # mutated state, so reset only this camera on next frame.
-                        trackers[cam] = None
-                try:
-                    h, w = frame.shape[:2]
-                    for d in detections:
-                        x1, y1, x2, y2 = (int(x) for x in d['box'])
-                        x1, x2 = max(0, x1), min(w, x2)
-                        y1, y2 = max(0, y1), min(h, y2)
-                        if x2 - x1 < 12 or y2 - y1 < 24:
-                            continue
-                        feat = extractor(frame, [x1, y1, x2, y2]) if extractor else hsv_feature(frame, [x1, y1, x2, y2])
-                        key = f"{cam}:E{epoch}:L{int(d['id'])}"
-                        observations.append({
-                            'key': key, 'camera': cam, 'local_id': int(d['id']),
-                            'frame': packet.frame_index, 'time': now, 'conf': float(d.get('conf', 1)),
-                            'feature': feat, 'world': None, 'box': [x1, y1, x2, y2],
-                        })
-                        if save_preview:
-                            cv2.rectangle(frame, (x1, y1), (x2, y2), (42, 215, 85), 2)
-                            cv2.putText(frame, f"Local L{d['id']}", (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, .5, (255, 255, 255), 1)
-                    if save_preview:
-                        preview = out / 'previews' / f'{cam}.jpg'
-                        temp = preview.with_suffix('.tmp.jpg')
-                        cv2.imwrite(str(temp), frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
-                        temp.replace(preview)
-                except Exception as exc:
-                    state['errors'] += 1
-                    # Feature/preview libraries may include source details in exception text.
-                    state['last_error'] = f"frame postprocessing failed: {type(exc).__name__}"
-                # Processing FPS and latency cover the complete per-frame bridge
-                # work, including feature extraction and optional preview output.
-                finished = time.monotonic()
-                state['processing_latency_seconds'] = round(max(0.0, finished - packet.arrival_monotonic), 4)
-                state['processed_times'].append(finished)
-                state['processed_times'] = state['processed_times'][-30:]
-                if count - last_report >= report_every:
-                    publish_status()
-                    last_report = count
-                if count >= max_frames > 0:
-                    break
-            if len(observations)>max_observations:
-                # Only a rolling window. IDs may change in snapshots; labels are provisional.
-                observations=observations[-max_observations:]
+        for camera_id in streams:
+            processors[camera_id] = create_processor(camera_id)
+            processors[camera_id].start()
+            if processors[camera_id].status() == 'error':
+                stop_failed_processor_camera(camera_id)
+
+        shutdown_requested = False
+        while True:
+            processed_any = drain_results()
+            for camera_id, processor in processors.items():
+                if processor is not None and processor.status() == 'error':
+                    stop_failed_processor_camera(camera_id)
+
+            if not shutdown_requested:
+                if frame_budget.exhausted:
+                    worker_shutdown = manager.stop()
+                    for processor in processors.values():
+                        if processor is not None:
+                            processor.request_stop()
+                    shutdown_requested = True
+                elif manager.all_finished_and_empty():
+                    for processor in processors.values():
+                        if processor is not None:
+                            processor.request_stop()
+                    shutdown_requested = True
+
+            processors_done = all(
+                processor is None or not processor.is_alive()
+                for processor in processors.values()
+            )
+            result_queues_empty = all(
+                processor is None or processor.result_queue.empty()
+                for processor in processors.values()
+            )
+            if shutdown_requested and processors_done and result_queues_empty:
+                break
+
             now_mono = time.monotonic()
             if now_mono - last_health_write >= 1.0:
                 publish_status(include_analytics=False)
                 last_health_write = now_mono
-            if manager.all_finished_and_empty():
-                break
             if not processed_any:
                 time.sleep(.01)
     except KeyboardInterrupt:
         pass
     finally:
-        worker_shutdown = manager.stop()
+        if worker_shutdown is None:
+            worker_shutdown = manager.stop()
+        for processor in processors.values():
+            if processor is not None:
+                processor.request_stop()
+        # Drain bounded result queues while joining processors. Completed frame
+        # results remain visible even when shutdown begins with full queues.
+        shutdown_deadline = time.monotonic() + 5.0
+        while time.monotonic() < shutdown_deadline and any(
+            processor is not None and processor.is_alive()
+            for processor in processors.values()
+        ):
+            drain_results(allow_publish=False)
+            for processor in processors.values():
+                if processor is not None:
+                    processor.join(0.005)
+        drain_results(allow_publish=False, drain_all=True)
+        processing_worker_shutdown = {
+            camera_id: processor is None or processor.join(0)
+            for camera_id, processor in processors.items()
+        }
         try:
             publish_status(include_analytics=bool(observations))
         finally:

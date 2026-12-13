@@ -8,7 +8,7 @@ from live_bridge import run_bridge
 output = run_bridge("configs/live_cameras.example.json", max_frames=300)
 ```
 
-`max_frames=0` runs until stopped or all finite local files reach EOF. Positive values cap processed frames across all cameras. `tracker_factory(camera_id, settings)` remains available for controlled tests. It must return a callable accepting a BGR NumPy frame and returning a list of tracking dictionaries.
+`max_frames=0` runs until stopped or all finite local files and their processing/result queues have drained. Positive values cap stride-selected frames across all cameras using a thread-safe shared reservation budget. `tracker_factory(camera_id, settings)` remains available for controlled tests and tracker initialization/recreation. It must return a callable accepting a BGR NumPy frame and returning a list of tracking dictionaries.
 
 ## Capture API
 
@@ -42,7 +42,7 @@ Boxes are pixel xyxy coordinates. `id` is local to a tracker instance/stream epo
 
 ## Status semantics
 
-Camera status values include `connecting`, `online`, `offline`, `reconnecting`, `finished`, `stopped`, and `error`. `finished` means a finite local source reached EOF. `offline` means a live source is not producing frames and retry is pending. `epoch` is retained as a version 1 alias of `stream_epoch`. Legacy keys in `bridge_status.json` remain present. `events.sqlite3` retains its `event_log` table and columns.
+Camera status values include `connecting`, `online`, `offline`, `reconnecting`, `finished`, `stopped`, and `error`. `finished` means a finite local source reached EOF; final bridge completion additionally waits for per-camera processing and result queues to drain. `offline` means a live source is not producing frames and retry is pending. `epoch` is retained as a version 1 alias of `stream_epoch`. Legacy keys in `bridge_status.json` remain present; additive processing-worker status, stop, error, and bounded result-queue fields are published per camera. `processing_workers_stopped` is an additive top-level map. `events.sqlite3` retains its `event_log` table and columns.
 
 `coverage_gaps` rows identify the camera, gap type, wall-clock start/end, duration when measurable, missing frame count when applicable, and stream epoch. Queue-overflow losses are counted and observed through frame-index gaps. Credential values and complete source URLs are not written to status or events.
 

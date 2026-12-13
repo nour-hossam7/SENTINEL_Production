@@ -22,10 +22,22 @@
 | `uptime_seconds` | Accumulated time between successful capture connection and disconnection. |
 | `detector` | Inference calls/success/failures and elapsed time/FPS, tracking update calls/failures, and raw/kept/removed counts when exposed by the tracker. |
 | `last_error` | Safe error type or generic failure text; stream URLs and credentials are excluded. |
+| `capture_backend_name`, `capture_backend_introspection_available` | Sanitized name returned by OpenCV for the opened capture, and whether that introspection succeeded. The name can be `null`. |
+| `capture_backend_preference` | API preference used by the current capture path (`CAP_ANY`). |
+| `timeout_parameters_requested` | Whether the worker attempted the parameterized VideoCapture constructor with timeout values. |
+| `timeout_constructor_accepted` | `true` when that constructor returned an opened capture, `false` when the parameterized call was rejected, or `null` when acceptance could not be determined. This does not prove the backend enforces the timeouts. |
+| `timeout_backend_support_documented` | Whether the selected backend is one for which OpenCV documents timeout-property applicability; `null` if backend introspection failed. |
+| `timeout_behavior_verified` | Whether a blocking operation was empirically tested against a deadline. Currently always `false`; property readback is not verification. |
+| `timeout_guarantee` | `not_requested`, `unknown_backend_unverified`, `backend_not_documented_for_timeouts`, or `unverified_cap_any`. None of these values asserts a hard timeout guarantee. |
+| `read_timeout_supported` | Legacy compatibility field based only on positive `CAP_PROP_READ_TIMEOUT_MSEC` readback; it is not evidence of empirical timeout behavior. |
+| `processing_worker_status` | Per-camera processing thread state such as `starting`, `running`, `finished`, `stopped`, `limit_reached`, or `error`. |
+| `processing_worker_stopped` | Whether the per-camera processing thread has exited at the time of the snapshot. A false value may indicate a stalled call; threads cannot be forcibly cancelled safely. |
+| `processing_worker_errors`, `processing_worker_last_error` | Safe worker error count and most recent processing-worker error description. Error text contains exception types only. |
+| `processing_result_queue_size`, `processing_result_queue_capacity` | Current occupancy and fixed capacity of that camera's completed-result queue. Capacity matches capture queue capacity. |
 | `coverage_gaps` | Completed outage intervals and the current active outage, when any. |
 
 Capture and inference FPS are operational indicators. They say nothing about object detection quality, track identity correctness, or cross-camera matching accuracy.
 
 Capture workers retain at most the latest 200 completed outage records in memory. The bridge likewise keeps the latest 200 processed frame-index gaps; each published health snapshot includes at most 200 combined coverage records. This bounds health-history memory during long runs. Older gap details are not retained in the status history, while aggregate counters and the SQLite event log remain separate.
 
-Capture FPS uses a rolling set of recent monotonic arrival times and is reset on a new epoch. Processing FPS uses recent bridge frame completion times and is also reset on epoch changes. Both require at least two timestamps. Queue utilization is clamped to `[0, 1]`. Wall-clock timestamps are reserved for externally persisted event times; age, latency, uptime, and outage duration use monotonic time.
+Capture FPS uses a rolling set of recent monotonic arrival times and is reset on a new epoch. Processing FPS uses recent per-camera worker completion times and is also reset on epoch changes. Both require at least two timestamps. Queue utilization is clamped to `[0, 1]`. Wall-clock timestamps are reserved for externally persisted event times; age, latency, uptime, and outage duration use monotonic time.

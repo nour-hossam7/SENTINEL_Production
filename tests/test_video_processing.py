@@ -181,6 +181,166 @@ def test_failed_open_is_not_counted_as_failed_read_and_redacts_url():
     worker.stop()
 
 
+def test_failed_initial_open_retries_and_delivers_frame():
+    attempts = 0
+
+    class ClosedCapture(FakeCapture):
+        def isOpened(self):
+            return False
+
+    def factory(_source):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return ClosedCapture([])
+        return FakeCapture(frames(1))
+
+    worker = CameraCaptureWorker(
+        'A', 'rtsp://camera-a', queue_capacity=2, retry_interval=0.01,
+        max_retry_interval=0.02, capture_factory=factory,
+    ).start()
+    try:
+        assert wait_for(lambda: worker.health()['total_captured_frames'] >= 1)
+        packet = worker.get()
+        assert packet is not None
+        assert packet.camera_id == 'A'
+        assert packet.frame_index == 1
+        health = worker.health()
+        assert attempts >= 2
+        assert health['failed_open_attempts'] >= 1
+        assert health['total_captured_frames'] >= 1
+    finally:
+        worker.stop()
+
+
+def test_camera_manager_workers_own_independent_queues_and_drop_counters():
+    manager = CameraManager(
+        {'A': 'rtsp://camera-a', 'B': 'rtsp://camera-b'},
+        queue_capacity=1, overflow_policy='drop_newest',
+    )
+    worker_a = manager.workers['A']
+    worker_b = manager.workers['B']
+    assert worker_a.queue is not worker_b.queue
+
+    def packet(camera_id, frame_index):
+        return FramePacket(
+            camera_id=camera_id,
+            frame=np.zeros((2, 2, 3), dtype=np.uint8),
+            frame_index=frame_index,
+            capture_timestamp=float(frame_index),
+            arrival_monotonic=float(frame_index),
+            stream_epoch=1,
+        )
+
+    worker_a._enqueue(packet('A', 1))
+    worker_a._enqueue(packet('A', 2))
+    worker_b._enqueue(packet('B', 1))
+
+    assert worker_a.health()['dropped_frames'] == 1
+    assert worker_b.health()['dropped_frames'] == 0
+    assert worker_a.get().frame_index == 1
+    packet_b = worker_b.get()
+    assert packet_b.camera_id == 'B' and packet_b.frame_index == 1
+
+
+def test_timeout_and_backend_health_separates_request_acceptance_and_verification(monkeypatch):
+    import video_processing.capture as capture_module
+
+    class OpenCapture:
+        def isOpened(self):
+            return True
+
+        def get(self, prop):
+            if prop == cv2.CAP_PROP_READ_TIMEOUT_MSEC:
+                return 5000
+            return 0
+
+        def getBackendName(self):
+            return 'FFMPEG'
+
+        def release(self):
+            pass
+
+    calls = []
+
+    def factory(*args):
+        calls.append(args)
+        return OpenCapture()
+
+    monkeypatch.setattr(capture_module.cv2, 'VideoCapture', factory)
+    worker = CameraCaptureWorker('A', 'rtsp://camera-a', capture_factory=factory)
+    opened = worker._open()
+    health = worker.health()
+    assert opened is not None
+    assert len(calls[0]) == 3  # source, CAP_ANY preference, timeout parameters
+    assert health['capture_backend_name'] == 'FFMPEG'
+    assert health['capture_backend_introspection_available'] is True
+    assert health['capture_backend_preference'] == 'CAP_ANY'
+    assert health['timeout_parameters_requested'] is True
+    assert health['timeout_constructor_accepted'] is True
+    assert health['read_timeout_supported'] is True  # legacy property readback only
+    assert health['timeout_backend_support_documented'] is True
+    assert health['timeout_behavior_verified'] is False
+    assert health['timeout_guarantee'] == 'unverified_cap_any'
+    opened.release()
+
+
+def test_rejected_timeout_constructor_is_reported_without_claiming_verification(monkeypatch):
+    import video_processing.capture as capture_module
+
+    class OpenCapture:
+        def isOpened(self):
+            return True
+
+        def get(self, _prop):
+            return 0
+
+        def getBackendName(self):
+            return 'MSMF'
+
+        def release(self):
+            pass
+
+    calls = []
+
+    def factory(*args):
+        calls.append(args)
+        if len(args) == 3:
+            raise TypeError('timeout parameters rejected')
+        return OpenCapture()
+
+    monkeypatch.setattr(capture_module.cv2, 'VideoCapture', factory)
+    worker = CameraCaptureWorker('A', 'rtsp://camera-a', capture_factory=factory)
+    opened = worker._open()
+    health = worker.health()
+    assert opened is not None
+    assert len(calls) == 2
+    assert health['timeout_parameters_requested'] is True
+    assert health['timeout_constructor_accepted'] is False
+    assert health['timeout_behavior_verified'] is False
+    assert health['timeout_backend_support_documented'] is False
+    assert health['timeout_guarantee'] == 'backend_not_documented_for_timeouts'
+    assert health['last_error'] is None
+    opened.release()
+
+
+def test_backend_introspection_failure_is_safe_and_does_not_expose_exception():
+    class BrokenIntrospectionCapture(FakeCapture):
+        def getBackendName(self):
+            raise RuntimeError('rtsp://secret-user:secret-password/backend failure')
+
+    capture = BrokenIntrospectionCapture([])
+    worker = CameraCaptureWorker('A', 'rtsp://camera-a', capture_factory=lambda _source: capture)
+    opened = worker._open()
+    health = worker.health()
+    assert opened is capture
+    assert health['capture_backend_name'] is None
+    assert health['capture_backend_introspection_available'] is False
+    assert 'secret-user' not in str(health) and 'secret-password' not in str(health)
+    assert worker._safe_backend_name(FakeCapture([])) is None
+    opened.release()
+
+
 def test_backend_exception_text_is_not_exposed_in_health():
     secret_url = 'rtsp://test_user:test_password@127.0.0.1:8554/stream'
 
