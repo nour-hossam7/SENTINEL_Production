@@ -22,7 +22,7 @@ The current source tree keeps application modules at the repository root for com
 
 ### Detection
 
-`YoloTracker` resolves model paths locally and checks that the weights file exists before constructing Ultralytics YOLO. A missing file raises a clear `FileNotFoundError`; this path does not substitute an online model. The offline and bridge orchestrators process cameras serially, so they now create one detector model and share it across per-camera `YoloTracker` wrappers. Each wrapper still has its own independent ByteTrack instance. This removes redundant per-camera YOLO model loading without sharing track state. Default classes are `[0]` (person), confidence defaults to `0.25`, device `auto` selects CUDA when available and CPU otherwise, and explicit unavailable CUDA requests fail clearly. The tracked output contract remains:
+`YoloTracker` resolves model paths locally and checks that the weights file exists before constructing Ultralytics YOLO. A missing file raises a clear `FileNotFoundError`; this path does not substitute an online model. The offline `run_analysis()` path shares one detector across its serial per-camera tracker wrappers; `live_bridge.py` instead gives each independent processing worker its own detector model and ByteTrack state. Default classes are `[0]` (person), confidence defaults to `0.25`, device `auto` selects CUDA when available and CPU otherwise, and explicit unavailable CUDA requests fail clearly. The tracked output contract remains:
 
 ```json
 {"id": 17, "box": [12, 20, 80, 190], "conf": 0.91}
@@ -56,6 +56,14 @@ Capture health tracks connection state, last successful wall timestamp, monotoni
 Audit finding fixed: completed capture outage histories and processed bridge frame-gap histories previously accumulated without an in-memory bound. Both now retain at most the latest 200 records; published coverage history remains capped at 200. Two regression tests exercise both bounds. This does not change the status field names or SQLite schema.
 
 Timeout behavior depends on the active OpenCV backend. Shutdown attempts bounded joins and best-effort release but cannot portably cancel every possible stuck native read. Fake-source tests do not establish physical RTSP/NVR behavior.
+
+### Per-camera processing isolation
+
+`live_bridge.py` starts one processing worker per camera. Each worker consumes that camera's FIFO capture queue, owns its tracker, detector model, optional model-backed feature extractor, health state, and bounded result queue. Model-backed resources initialize sequentially; frames are not passed concurrently through a shared detector. The central bridge coordinator alone aggregates observations, updates SQLite, writes `bridge_status.json`, and performs final reporting. The public `run_bridge(config_path, max_frames=0, tracker_factory=None, output_dir=None)` call and `tracker_factory(camera_id, settings)` injection contract are preserved.
+
+Result queues use the configured capture queue capacity. Workers use timed blocking puts and retain completed results until the coordinator drains them; this backpressure can cause the existing capture queue overflow policy to drop newer or older capture packets under sustained overload. The coordinator drains results during shutdown, and finite sources finish after the capture queue and admitted processing work are drained. A reconnect advances only the affected camera's epoch, recreates that camera's tracker, and reuses its detector model. Processor failures are reported per camera; synthetic tests verify a slow or failing camera does not stop another camera under normal thread scheduling.
+
+This design loads one detector per camera, plus one model-backed feature extractor per camera when configured. Memory therefore grows with camera count and GPU allocations may contend or exhaust available VRAM. Threads do not safely cancel arbitrary blocked native calls or Python code that never returns. Shutdown reports a processor that exceeds its join deadline; hard recovery deadlines would require a future supervised child-process capture/processing design, which is not implemented here.
 
 ### Dependencies, model, and encoders
 
@@ -95,9 +103,7 @@ The model is local-only and remains ignored by Git. Core and standalone diagnost
 
 Executed checks:
 
-- Focused Person 1 tests: `.\.venv\Scripts\python.exe -m pytest -v -p no:cacheprovider --basetemp .pytest_tmp_person1_focused tests/test_person1_diagnostics.py tests/test_core.py tests/test_yolo_tracker.py tests/test_video_processing.py tests/test_bundled_real_media.py` ??? **57 passed**.
-- Full repository tests: `.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --basetemp .pytest_tmp_person1_final2` ??? **65 passed in 8.86 seconds**.
-- Compiled all **29 Python source files** with built-in `compile()` without writing bytecode.
+- Historical test and compilation counts have been superseded by the final completion pass in section 9.
 - Parsed every project YAML and JSON configuration successfully.
 - `live_bridge.py --help`, `tools/person1_detection_evaluation.py --help`, and `tools/compare_trackers.py --help` all succeeded.
 - Ran `validate_setup.py`; it confirmed the installed CV/model packages and reported the missing UI packages listed above. `pip check` reported no broken installed-package requirements.
@@ -222,3 +228,19 @@ Modified:
 - `docs/operations/camera_health.md` (bounded history semantics)
 
 Intentionally unchanged: `citic_core.py` detection/tracking output contract and duplicate thresholds, both tracker YAML settings, `app.py`, database schema, and public bridge/capture API. No Person 2/3/4 modules were modified.
+
+## 9. Final completion and validation pass
+
+The final audit includes the Person 1 detection/tracking code and tools, capture workers and per-camera bounded queues, OpenCV backend and timeout metadata, reconnect and timestamp handling, per-camera processing workers and bounded result queues, central bridge coordination, SQLite/status contracts, and EOF/shutdown handling. Inspection and automated contract tests confirmed that the SQLite `event_log` schema and existing bridge status keys remain present; processor health fields are additive. `run_bridge()` and `tracker_factory(camera_id, settings)` retain their public signatures/contracts. No hardware or manual camera test was performed during this pass.
+
+Final fresh checks in the existing Windows `.venv`:
+
+- Complete suite: `.venv\Scripts\python.exe -m pytest -v -p no:cacheprovider --basetemp .pytest_tmp_person1_final_completion` — **86 passed in 14.11 seconds**.
+- Compilation: built-in `compile()` check on **33 Python files** — passed; it did not write bytecode.
+- CLI smoke checks all returned successfully: `.venv\Scripts\python.exe live_bridge.py --help`, `.venv\Scripts\python.exe tools\inspect_raw_detections.py --help`, `.venv\Scripts\python.exe tools\person1_detection_evaluation.py --help`, and `.venv\Scripts\python.exe tools\compare_trackers.py --help`.
+- `git diff --check` — passed; Git emitted only line-ending normalization warnings.
+- The full suite includes tests for worker/model isolation, slow-camera progress, local failure, bounded queues and backpressure, FIFO/stride, reconnect-local tracker reset, failed-open recovery, backend/timeout reporting, and finite-file EOF draining. The tests use deterministic synthetic/fake capture where appropriate; they do not establish hardware reliability or detection accuracy.
+
+Previously collected operational measurements remain those recorded in sections 4 and 5. They are short local runs, not capacity guarantees. Detection precision, recall, F1, false positives, and false negatives remain unmeasured because there is no image-space ground truth. Performance measurements were not repeated during this final pass. There is no cross-camera identity matching; that is Person 2 scope.
+
+Final readiness remains **PARTIAL** as an evidence verdict: Person 1 implementation and automated checks pass, while labeled detection accuracy, physical camera/RTSP behavior, and deployment-scale performance remain unvalidated. OpenCV timeout enforcement is backend-dependent and best-effort; Python threads cannot safely cancel arbitrary blocked native calls. Per-camera model memory/GPU contention is a deployment consideration, and track IDs are not verified person identities.
