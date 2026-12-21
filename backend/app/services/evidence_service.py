@@ -232,9 +232,15 @@ class EvidenceService:
         }
 
     def get_evidence(self, identifier: str, *, actor: User) -> dict[str, Any]:
+        from ..core.permissions import enforce_site_access
+
         row = self.repo.get_by_id_or_evidence_id(identifier)
         if row is None:
             raise NotFoundError(f"Evidence '{identifier}' not found")
+        if row.event_id:
+            ev = self.events.get_by_event_id(row.event_id)
+            if ev is not None:
+                enforce_site_access(actor, ev.site_id)
         payload = self.to_safe_response(row)
         self.audit.record(
             action="evidence.access",
@@ -248,9 +254,12 @@ class EvidenceService:
         return payload
 
     def list_event_evidence(self, event_identifier: str, *, actor: User) -> list[dict[str, Any]]:
+        from ..core.permissions import enforce_site_access
+
         ev = self.events.get_by_id_or_event_id(event_identifier)
         if ev is None:
             raise NotFoundError(f"Event '{event_identifier}' not found")
+        enforce_site_access(actor, ev.site_id)
         rows = self.repo.list_for_event(ev.event_id)
         results = [self.to_safe_response(r) for r in rows]
         self.audit.record(

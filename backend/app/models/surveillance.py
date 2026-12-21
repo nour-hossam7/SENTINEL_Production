@@ -241,3 +241,70 @@ class ReviewRecord(Base):
     reviewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     event: Mapped[EventRecord] = relationship("EventRecord", back_populates="reviews")
+
+
+class CaseEventLink(Base):
+    """Many-to-many link associating reviewed or active RuleEvents with a Case."""
+
+    __tablename__ = "case_events"
+    __table_args__ = (
+        UniqueConstraint("case_id", "event_id", name="uq_case_events_case_event"),
+        Index("ix_case_events_event_id", "event_id"),
+    )
+
+    case_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("cases.case_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    event_id: Mapped[str] = mapped_column(
+        String(160),
+        ForeignKey("events.event_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    linked_by_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    linked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class CaseRecord(TimestampMixin, Base):
+    """Site-scoped investigation / review case grouping related events."""
+
+    __tablename__ = "cases"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('open', 'in_review', 'closed', 'archived')",
+            name="valid_case_status",
+        ),
+        CheckConstraint(
+            "priority IN ('low', 'medium', 'high', 'critical')",
+            name="valid_case_priority",
+        ),
+        Index("ix_cases_site_status", "site_id", "status"),
+        Index("ix_cases_assigned_to", "assigned_to_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    case_id: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    site_id: Mapped[str] = mapped_column(String(128), nullable=False, default="default", index=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="open")
+    priority: Mapped[str] = mapped_column(String(32), nullable=False, default="medium")
+    assigned_to_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_by_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+
+    event_links: Mapped[list[CaseEventLink]] = relationship(
+        "CaseEventLink",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )

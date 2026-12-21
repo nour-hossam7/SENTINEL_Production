@@ -43,6 +43,7 @@ def _user_to_me(user: User) -> CurrentUserResponse:
         mfa_enabled=user.mfa_enabled,
         roles=user.role_names,
         permissions=sorted(user.permission_names),
+        allowed_sites=list(user.allowed_sites) if user.allowed_sites is not None else None,
         created_at=user.created_at,
         last_login_at=user.last_login_at,
     )

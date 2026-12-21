@@ -36,6 +36,8 @@ class Permissions:
     EVENTS_WRITE = "events:write"
     EVENTS_REVIEW = "events:review"
     EVENTS_EXPORT = "events:export"
+    CASES_READ = "cases:read"
+    CASES_WRITE = "cases:write"
     EVIDENCE_READ = "evidence:read"
     EVIDENCE_WRITE = "evidence:write"
     EVIDENCE_EXPORT = "evidence:export"
@@ -58,6 +60,8 @@ ALL_PERMISSIONS: dict[str, str] = {
     Permissions.EVENTS_WRITE: "Ingest events from Person 2 rule engine adapters",
     Permissions.EVENTS_REVIEW: "Submit human review decisions (confirm, reject, uncertain)",
     Permissions.EVENTS_EXPORT: "Export authorized event metadata packages (excluding appearance features)",
+    Permissions.CASES_READ: "View permitted investigation and review cases",
+    Permissions.CASES_WRITE: "Create/update permitted cases and link events",
     Permissions.EVIDENCE_READ: "Access authorized evidence metadata",
     Permissions.EVIDENCE_WRITE: "Register evidence metadata records",
     Permissions.EVIDENCE_EXPORT: "Export authorized evidence reference packages",
@@ -69,11 +73,11 @@ ALL_PERMISSIONS: dict[str, str] = {
 
 DEFAULT_ROLE_PERMISSIONS: dict[str, tuple[str, list[str]]] = {
     "Admin": (
-        "Full system administration, user/role management, cameras, events, evidence, exports, and audit logs",
+        "Full system administration, user/role management, cameras, events, cases, evidence, exports, and audit logs",
         sorted(ALL_PERMISSIONS.keys()),
     ),
     "Operator": (
-        "Monitor cameras, ingest/observe live events and observations, inspect VMS health",
+        "Monitor cameras, ingest/observe live events and observations, open cases, inspect VMS health",
         [
             Permissions.CAMERAS_READ,
             Permissions.OBSERVATIONS_READ,
@@ -81,17 +85,21 @@ DEFAULT_ROLE_PERMISSIONS: dict[str, tuple[str, list[str]]] = {
             Permissions.TRACKS_READ,
             Permissions.EVENTS_READ,
             Permissions.EVENTS_WRITE,
+            Permissions.CASES_READ,
+            Permissions.CASES_WRITE,
             Permissions.EVIDENCE_WRITE,
             Permissions.VMS_READ,
         ],
     ),
     "Reviewer": (
-        "Review surveillance events (confirm, reject, uncertain) and access authorized evidence",
+        "Review surveillance events (confirm, reject, uncertain), manage review cases, and access authorized evidence",
         [
             Permissions.CAMERAS_READ,
             Permissions.TRACKS_READ,
             Permissions.EVENTS_READ,
             Permissions.EVENTS_REVIEW,
+            Permissions.CASES_READ,
+            Permissions.CASES_WRITE,
             Permissions.EVIDENCE_READ,
         ],
     ),
@@ -102,16 +110,18 @@ DEFAULT_ROLE_PERMISSIONS: dict[str, tuple[str, list[str]]] = {
             Permissions.TRACKS_READ,
             Permissions.EVENTS_READ,
             Permissions.EVENTS_EXPORT,
+            Permissions.CASES_READ,
             Permissions.EVIDENCE_READ,
             Permissions.EVIDENCE_EXPORT,
         ],
     ),
     "Viewer": (
-        "Read-only access to explicitly permitted camera, track, and event summaries",
+        "Read-only access to explicitly permitted camera, track, case, and event summaries",
         [
             Permissions.CAMERAS_READ,
             Permissions.TRACKS_READ,
             Permissions.EVENTS_READ,
+            Permissions.CASES_READ,
         ],
     ),
 }
@@ -172,3 +182,26 @@ def require_permissions(*required_permissions: str) -> Callable[..., User]:
         return current_user
 
     return _dependency
+
+
+def permitted_sites_for_user(user: User) -> Optional[list[str]]:
+    """Return allowed site IDs for a user, or None when unrestricted (Admin / unset scope)."""
+    if Permissions.SYSTEM_MANAGE in user.permission_names:
+        return None
+    if user.allowed_sites is None:
+        return None
+    return [str(s).strip() for s in user.allowed_sites if str(s).strip()]
+
+
+def enforce_site_access(user: User, site_id: Optional[str]) -> None:
+    """Enforce server-side site-level authorization when the user has an explicit site scope."""
+    allowed = permitted_sites_for_user(user)
+    if allowed is None:
+        return
+    target = str(site_id or "default").strip()
+    if target not in allowed:
+        raise AuthorizationError(
+            "Access denied for requested site",
+            error_code="site_access_denied",
+            details={"requested_site_id": target},
+        )

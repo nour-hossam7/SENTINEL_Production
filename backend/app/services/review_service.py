@@ -10,6 +10,7 @@ from multi_camera_intelligence.metadata import normalize_review_state, update_re
 from ..core.config import Settings
 from ..core.exceptions import DomainValidationError, NotFoundError
 from ..core.logging import correlation_id_ctx
+from ..core.permissions import enforce_site_access
 from ..core.security import utcnow
 from ..models.auth import User
 from ..models.reliability import OutboxEvent
@@ -42,6 +43,7 @@ class ReviewService:
         event_row = self.events.get_by_id_or_event_id(event_identifier)
         if event_row is None:
             raise NotFoundError(f"Event '{event_identifier}' not found")
+        enforce_site_access(reviewer, event_row.site_id)
 
         try:
             canonical_state = normalize_review_state(review_state)

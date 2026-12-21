@@ -42,6 +42,7 @@ class UserCreate(BaseModel):
     is_active: bool = True
     is_verified: bool = False
     role_names: list[str] = Field(default_factory=lambda: ["Viewer"])
+    allowed_sites: Optional[list[str]] = None
 
 
 class UserUpdate(BaseModel):
@@ -49,6 +50,7 @@ class UserUpdate(BaseModel):
     full_name: Optional[str] = Field(default=None, max_length=150)
     is_active: Optional[bool] = None
     is_verified: Optional[bool] = None
+    allowed_sites: Optional[list[str]] = None
 
 
 class UserRoleAssignRequest(BaseModel):
@@ -64,6 +66,7 @@ class UserRead(BaseModel):
     is_verified: bool
     mfa_enabled: bool
     roles: list[str]
+    allowed_sites: Optional[list[str]] = None
     created_at: datetime
     updated_at: datetime
     last_login_at: Optional[datetime] = None

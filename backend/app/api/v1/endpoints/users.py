@@ -26,6 +26,7 @@ def _to_user_read(user: User) -> UserRead:
         is_verified=user.is_verified,
         mfa_enabled=user.mfa_enabled,
         roles=user.role_names,
+        allowed_sites=list(user.allowed_sites) if user.allowed_sites is not None else None,
         created_at=user.created_at,
         updated_at=user.updated_at,
         last_login_at=user.last_login_at,
@@ -80,6 +81,11 @@ def create_user(
         missing = sorted(set(requested_roles) - found)
         raise DomainValidationError("Unknown role(s)", details={"missing_roles": missing})
 
+    clean_sites = (
+        [s.strip() for s in payload.allowed_sites if s.strip()]
+        if payload.allowed_sites is not None
+        else None
+    )
     user = User(
         username=clean_username,
         email=clean_email,
@@ -87,6 +93,7 @@ def create_user(
         full_name=payload.full_name,
         is_active=payload.is_active,
         is_verified=payload.is_verified,
+        allowed_sites=clean_sites,
         roles=roles,
     )
     users_repo.add(user)
@@ -96,7 +103,7 @@ def create_user(
         resource_id=str(user.id),
         result="success",
         actor=actor,
-        metadata={"username": user.username, "roles": user.role_names},
+        metadata={"username": user.username, "roles": user.role_names, "allowed_sites": clean_sites},
     )
     db.commit()
     return _to_user_read(users_repo.get_by_id(user.id) or user)
@@ -134,6 +141,9 @@ def update_user(
     if payload.is_verified is not None:
         user.is_verified = payload.is_verified
         changed.append("is_verified")
+    if payload.allowed_sites is not None:
+        user.allowed_sites = [s.strip() for s in payload.allowed_sites if s.strip()]
+        changed.append("allowed_sites")
 
     audit.record(
         action="user.update",

@@ -5,16 +5,18 @@ This index is the authoritative entry point for SENTINEL Production documentatio
 > **Person 4 Starting Point:** Start with [Person 4 Backend Handover](handover/PERSON_4_BACKEND_HANDOVER.md), then review [API Integration Examples](handover/API_INTEGRATION_EXAMPLES.md) and [Database Integration Guide](handover/DATABASE_INTEGRATION_GUIDE.md). **Person 4 has not started** and is not implemented in this repository.
 
 ## 1. Handover & Integration (Start Here for Person 4)
-- [Person 4 Backend Handover](handover/PERSON_4_BACKEND_HANDOVER.md) — Startup, env setup, migrations, dev user bootstrap, auth/JWT/MFA flow, RBAC, cameras, events, reviews, evidence, pagination, and OpenAPI.
-- [API Integration Examples & Catalog](handover/API_INTEGRATION_EXAMPLES.md) — Complete `/api/v1` endpoint catalog with curl commands and exact response payloads.
-- [Database Integration Guide](handover/DATABASE_INTEGRATION_GUIDE.md) — ER diagram, 15 normalized tables, enums, state transitions, and migration commands.
-- [API & Downstream Integration Contract](api/api_contract.md) — Stable P1 → P2 → P3 data contracts (`TrackingObservation`, `ObservationSegment`, `RuleEvent`, `EvidenceRef`, `CameraHealth`, REST API v1).
+- [Person 4 Backend Handover](handover/PERSON_4_BACKEND_HANDOVER.md) — Startup, env setup, migrations, dev user bootstrap, auth/JWT/MFA flow, RBAC & site scoping, cameras, events, cases, reviews, evidence, pagination, assistant boundary, and OpenAPI.
+- [API Integration Examples & Catalog](handover/API_INTEGRATION_EXAMPLES.md) — Complete `/api/v1` endpoint catalog (`49` paths / `59` operations) with curl commands and exact response payloads.
+- [Database Integration Guide](handover/DATABASE_INTEGRATION_GUIDE.md) — ER diagram, 17 normalized tables, enums, state transitions, and migration commands.
+- [P1 → P2 → P3 Integration Contracts](integrations/p1_p2_p3_contracts.md) & [API & Downstream Contract](api/api_contract.md) — Stable `TrackingObservation`, `ObservationSegment`, `RuleEvent`, `EvidenceRef`, `CameraHealth`, and REST API v1 contracts.
 
 ## 2. Architecture, Security & Operations
 - [System Architecture (P1/P2/P3 Boundary)](architecture/system_architecture.md)
 - [Backend Architecture (Person 3)](architecture/backend_architecture.md)
-- [Database Schema & Migrations](database/schema.md)
+- [End-to-End Data Flow (P1 → P2 → P3 → P4 Boundary)](architecture/data_flow.md)
+- [Database Schema](database/schema.md) & [Alembic Migrations Guide](database/migrations.md)
 - [Authentication, RBAC, MFA & OIDC SSO](security/authentication_and_authorization.md)
+- [Data Governance, Retention & Privacy Boundary](security/data_governance.md)
 - [VMS Integration Layer](integrations/vms_integration.md)
 - [PostgreSQL Backup & Recovery](operations/backup_and_recovery.md)
 - [Camera Health Contract](operations/camera_health.md)
@@ -24,6 +26,7 @@ This index is the authoritative entry point for SENTINEL Production documentatio
 
 ## 3. Audits, Traceability & Release Readiness
 - [Release Readiness & Manifest](RELEASE_READINESS.md)
+- [Final Repository Audit (Stages A–F)](audit/FINAL_REPOSITORY_AUDIT.md)
 - [Repository Cleanup Report](audit/REPOSITORY_CLEANUP_REPORT.md)
 - [Requirements Traceability Matrix](audit/REQUIREMENTS_TRACEABILITY_MATRIX.md)
 - [Final Validation Report](audit/FINAL_VALIDATION_REPORT.md)

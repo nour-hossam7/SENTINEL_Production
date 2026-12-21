@@ -94,6 +94,9 @@ class User(TimestampMixin, Base):
     oidc_provider: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     oidc_subject: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
+    # Optional site-scoped access restriction (None = unrestricted/all sites; list = permitted site_ids)
+    allowed_sites: Mapped[Optional[list[str]]] = mapped_column(JSON, nullable=True)
+
     roles: Mapped[list[Role]] = relationship(
         "Role",
         secondary="user_roles",

@@ -17,8 +17,8 @@
 | CV lockfile snapshots | `configs/requirements-cv.lock.txt`, `configs/requirements-full.lock.txt` |
 | Model manifest & checksum | `configs/model_manifest.json` — `models/yolo11n.pt` (local-only, gitignored; expected size `5,613,764` bytes; SHA-256 `0EBBC80D4A7680D14987A577CD21342B65ECFD94632BD9A8DA63AE6417644EE1`; never auto-downloaded) |
 | Video encoder | Bundled `imageio-ffmpeg` (`libx264=yes` verified via `scripts/validate_setup.py`) |
-| Database schema revision | Alembic `0001_initial_sentinel_backend` (15 domain tables, PostgreSQL primary target) |
-| REST API contract | `/api/v1` (OpenAPI 3.1: `46` paths / `54` operations) |
+| Database schema revision | Alembic `0002_add_cases_and_site_scope` (17 domain tables + `alembic_version`, PostgreSQL primary target) |
+| REST API contract | `/api/v1` (OpenAPI 3.1: `49` paths / `59` operations; 5 roles / 21 permissions + `allowed_sites` site scoping) |
 
 ---
 

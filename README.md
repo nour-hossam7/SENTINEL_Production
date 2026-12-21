@@ -217,7 +217,7 @@ See [Person 1 validation](docs/PERSON_1_VALIDATION_REPORT.md), [Person 2 evaluat
 |---|---|---|---|
 | **Person 1** | Computer Vision & Video Processing | Software complete & tested (real-media/GPU/RTSP validation deferred) | [Person 1 Validation Report](docs/PERSON_1_VALIDATION_REPORT.md) |
 | **Person 2** | Multi-Camera Tracking & Event Intelligence | Software complete & tested (real-site pilot calibration deferred) | [Person 2 Evaluation Report](docs/PERSON_2_EVALUATION_REPORT.md) |
-| **Person 3** | Backend, Database, VMS Abstraction & Security | Software/API complete & tested (`29/29` backend tests; live PG/OIDC/VMS deferred) | [Person 3 Final Report](docs/PERSON_3_FINAL_REPORT.md) |
+| **Person 3** | Backend, Database, VMS Abstraction & Security | Software/API complete & tested (`31/31` backend tests; `17` tables; live PG/OIDC/VMS deferred) | [Person 3 Final Report](docs/PERSON_3_FINAL_REPORT.md) |
 | **Person 4** | Frontend, Dashboard, RAG & AI Assistant | **Not Started** (handover ready) | **[Person 4 Backend Handover](docs/handover/PERSON_4_BACKEND_HANDOVER.md)** |
 
 ### Separated Dependency Paths (Python 3.12 Verified)
@@ -240,7 +240,7 @@ cp .env.example .env  # set SENTINEL_DATABASE_URL (PostgreSQL or local dev SQLit
 
 - **Full Documentation Index:** [docs/README.md](docs/README.md)
 - **Person 4 Start Here:** [Person 4 Backend Handover](docs/handover/PERSON_4_BACKEND_HANDOVER.md), [API Integration Examples](docs/handover/API_INTEGRATION_EXAMPLES.md), and [Database Integration Guide](docs/handover/DATABASE_INTEGRATION_GUIDE.md)
-- **Audits & Release Manifest:** [Release Readiness](docs/RELEASE_READINESS.md), [Repository Cleanup Report](docs/audit/REPOSITORY_CLEANUP_REPORT.md), [Requirements Traceability Matrix](docs/audit/REQUIREMENTS_TRACEABILITY_MATRIX.md), and [Final Validation Report](docs/audit/FINAL_VALIDATION_REPORT.md)
+- **Audits & Release Manifest:** [Release Readiness](docs/RELEASE_READINESS.md), [Final Repository Audit](docs/audit/FINAL_REPOSITORY_AUDIT.md), [Repository Cleanup Report](docs/audit/REPOSITORY_CLEANUP_REPORT.md), [Requirements Traceability Matrix](docs/audit/REQUIREMENTS_TRACEABILITY_MATRIX.md), and [Final Validation Report](docs/audit/FINAL_VALIDATION_REPORT.md)
 
 ## 22. Development Guidelines
 

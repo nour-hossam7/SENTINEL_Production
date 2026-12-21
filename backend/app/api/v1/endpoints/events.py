@@ -9,7 +9,14 @@ from sqlalchemy.orm import Session
 
 from ....core.config import Settings
 from ....core.exceptions import DomainValidationError, NotFoundError
-from ....core.permissions import Permissions, get_app_settings, get_db_session, require_permissions
+from ....core.permissions import (
+    Permissions,
+    enforce_site_access,
+    get_app_settings,
+    get_db_session,
+    permitted_sites_for_user,
+    require_permissions,
+)
 from ....core.security import utcnow
 from ....models.auth import User
 from ....models.surveillance import EventRecord
@@ -75,6 +82,7 @@ def ingest_event(
     db: Session = Depends(get_db_session),
     settings: Settings = Depends(get_app_settings),
 ) -> EventIngestResponse:
+    enforce_site_access(actor, payload.site_id)
     row, created, outbox_enqueued = IngestionService(db, settings).ingest_event(
         payload.model_dump(),
         actor=actor,
@@ -100,13 +108,16 @@ def list_events(
     created_before: Optional[datetime] = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    _actor: User = Depends(require_permissions(Permissions.EVENTS_READ)),
+    actor: User = Depends(require_permissions(Permissions.EVENTS_READ)),
     db: Session = Depends(get_db_session),
 ) -> PaginatedResponse[EventRead]:
     if created_after is not None and created_before is not None and created_after > created_before:
         raise DomainValidationError("created_after must be earlier than or equal to created_before")
+    if site_id is not None:
+        enforce_site_access(actor, site_id)
     rows, total = EventRepository(db).list_events(
         site_id=site_id,
+        allowed_sites=permitted_sites_for_user(actor),
         camera_id=camera_id,
         event_type=event_type,
         review_state=review_state,
@@ -135,8 +146,11 @@ def export_events(
     """Export authorized event metadata (audited; never includes appearance features or raw paths)."""
     if created_after is not None and created_before is not None and created_after > created_before:
         raise DomainValidationError("created_after must be earlier than or equal to created_before")
+    if site_id is not None:
+        enforce_site_access(actor, site_id)
     rows, _total = EventRepository(db).list_events(
         site_id=site_id,
+        allowed_sites=permitted_sites_for_user(actor),
         camera_id=camera_id,
         event_type=event_type,
         review_state=review_state,
@@ -182,12 +196,13 @@ def export_events(
 @router.get("/{event_identifier}", response_model=EventRead)
 def get_event(
     event_identifier: str,
-    _actor: User = Depends(require_permissions(Permissions.EVENTS_READ)),
+    actor: User = Depends(require_permissions(Permissions.EVENTS_READ)),
     db: Session = Depends(get_db_session),
 ) -> EventRead:
     row = EventRepository(db).get_by_id_or_event_id(event_identifier)
     if row is None:
         raise NotFoundError(f"Event '{event_identifier}' not found")
+    enforce_site_access(actor, row.site_id)
     return to_event_read(row)
 
 
@@ -201,6 +216,7 @@ def get_event_timeline(
     row = EventRepository(db).get_by_id_or_event_id(event_identifier, with_relations=True)
     if row is None:
         raise NotFoundError(f"Event '{event_identifier}' not found")
+    enforce_site_access(actor, row.site_id)
 
     segment_read = None
     if row.segment_id:

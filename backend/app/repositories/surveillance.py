@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from ..models.surveillance import (
     Camera,
+    CaseRecord,
     EventRecord,
     EvidenceRecord,
     ReviewRecord,
@@ -159,6 +160,7 @@ class EventRepository:
         self,
         *,
         site_id: Optional[str] = None,
+        allowed_sites: Optional[list[str]] = None,
         camera_id: Optional[str] = None,
         event_type: Optional[str] = None,
         review_state: Optional[str] = None,
@@ -170,6 +172,11 @@ class EventRepository:
     ) -> tuple[list[EventRecord], int]:
         base = select(EventRecord)
         count_q = select(func.count(EventRecord.id))
+        if allowed_sites is not None:
+            if not allowed_sites:
+                return [], 0
+            base = base.where(EventRecord.site_id.in_(allowed_sites))
+            count_q = count_q.where(EventRecord.site_id.in_(allowed_sites))
         if site_id:
             base = base.where(EventRecord.site_id == site_id)
             count_q = count_q.where(EventRecord.site_id == site_id)
@@ -254,3 +261,59 @@ class ReviewRepository:
             .all()
         )
         return items, total
+
+
+class CaseRepository:
+    def __init__(self, db: Session):
+        self.db = db
+
+    def get_by_case_id(self, case_id: str) -> Optional[CaseRecord]:
+        stmt = select(CaseRecord).options(selectinload(CaseRecord.event_links)).where(CaseRecord.case_id == case_id)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_by_id_or_case_id(self, identifier: str) -> Optional[CaseRecord]:
+        if identifier.isdigit():
+            stmt = select(CaseRecord).options(selectinload(CaseRecord.event_links)).where(CaseRecord.id == int(identifier))
+            by_pk = self.db.execute(stmt).scalar_one_or_none()
+            if by_pk is not None:
+                return by_pk
+        return self.get_by_case_id(identifier)
+
+    def list_cases(
+        self,
+        *,
+        site_id: Optional[str] = None,
+        allowed_sites: Optional[list[str]] = None,
+        status: Optional[str] = None,
+        priority: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[CaseRecord], int]:
+        base = select(CaseRecord).options(selectinload(CaseRecord.event_links))
+        count_q = select(func.count(CaseRecord.id))
+        if allowed_sites is not None:
+            if not allowed_sites:
+                return [], 0
+            base = base.where(CaseRecord.site_id.in_(allowed_sites))
+            count_q = count_q.where(CaseRecord.site_id.in_(allowed_sites))
+        if site_id:
+            base = base.where(CaseRecord.site_id == site_id)
+            count_q = count_q.where(CaseRecord.site_id == site_id)
+        if status:
+            base = base.where(CaseRecord.status == status)
+            count_q = count_q.where(CaseRecord.status == status)
+        if priority:
+            base = base.where(CaseRecord.priority == priority)
+            count_q = count_q.where(CaseRecord.priority == priority)
+        total = int(self.db.execute(count_q).scalar_one())
+        items = list(
+            self.db.execute(base.order_by(CaseRecord.created_at.desc(), CaseRecord.id.desc()).limit(limit).offset(offset))
+            .scalars()
+            .all()
+        )
+        return items, total
+
+    def add(self, case_row: CaseRecord) -> CaseRecord:
+        self.db.add(case_row)
+        self.db.flush()
+        return case_row

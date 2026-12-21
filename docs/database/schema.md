@@ -4,13 +4,13 @@
 
 - **Primary Production Database:** **PostgreSQL** (`postgresql+psycopg://...` via `psycopg` v3 and SQLAlchemy 2.x connection pooling).
 - **Automated Testing:** Isolated per-test **SQLite** databases with `PRAGMA foreign_keys=ON` and full Alembic migration execution. SQLite is used strictly for isolated tests and is **not** assumed equivalent to PostgreSQL (PostgreSQL live-server validation remains deferred until a PostgreSQL instance is provisioned; offline PostgreSQL DDL generation is verified via `alembic -c backend/alembic.ini upgrade head --sql`).
-- **Schema Evolution:** Managed exclusively via Alembic migrations in `backend/app/db/migrations/versions/` (initial revision: `0001_initial_sentinel_backend`).
+- **Schema Evolution:** Managed exclusively via Alembic migrations in `backend/app/db/migrations/versions/` (`0001_initial_sentinel_backend` → `0002_add_cases_and_site_scope`; see [Migration Guide](migrations.md)).
 
-## 2. Normalized Entity Inventory (15 Domain Tables)
+## 2. Normalized Entity Inventory (17 Domain Tables)
 
 | Table | Primary Key | Key Unique / Check Constraints | Key Foreign Keys | Key Indexes |
 |---|---|---|---|---|
-| `users` | `id` | `UNIQUE(username)`, `UNIQUE(email)` | — | `username`, `email` |
+| `users` | `id` | `UNIQUE(username)`, `UNIQUE(email)` (plus nullable JSON `allowed_sites`) | — | `username`, `email` |
 | `roles` | `id` | `UNIQUE(name)` | — | `name` |
 | `permissions` | `id` | `UNIQUE(name)` | — | `name` |
 | `user_roles` | `(user_id, role_id)` | `UNIQUE(user_id, role_id)` | `user_id -> users.id (CASCADE)`, `role_id -> roles.id (CASCADE)` | `role_id` |
@@ -21,6 +21,8 @@
 | `track_segments` | `id` | `UNIQUE(segment_id)` | — | `segment_id`, `(camera_id, tracker_epoch, local_track_id)`, `(camera_id, start_sec, end_sec)`, `provisional_global_id` |
 | `tracking_observations` | `id` | `UNIQUE(camera_id, tracker_epoch, frame_id, local_track_id, track_segment_id)` | `track_segment_id -> track_segments.segment_id (RESTRICT)` | `camera_id`, `frame_timestamp`, `track_segment_id`, `(camera_id, tracker_epoch, local_track_id)`, `(track_segment_id, frame_timestamp)` |
 | `events` | `id` | `UNIQUE(event_id)`, `CHECK(review_state)`, `CHECK(quality_state)`, `CHECK(event_status)` | — | `event_id`, `event_type`, `camera_id`, `segment_id`, `(camera_id, event_type, created_at)`, `review_state`, `zone_id` |
+| `cases` | `id` | `UNIQUE(case_id)`, `CHECK(status)`, `CHECK(priority)` | `assigned_to_id -> users.id (SET NULL)`, `created_by_id -> users.id (SET NULL)` | `case_id`, `site_id`, `status`, `(site_id, status)` |
+| `case_events` | `(case_id, event_id)` | `UNIQUE(case_id, event_id)` | `case_id -> cases.case_id (CASCADE)`, `event_id -> events.event_id (CASCADE)` | `event_id` |
 | `evidence` | `id` | `UNIQUE(evidence_id)`, `CHECK(status)` | `event_id -> events.event_id (CASCADE)` | `evidence_id`, `event_id`, `(camera_id, status)` |
 | `review_records` | `id` | `CHECK(new_state)` | `event_id -> events.event_id (CASCADE)`, `reviewer_id -> users.id (SET NULL)` | `event_id`, `reviewer_id`, `(event_id, reviewed_at)` |
 | `audit_logs` | `id` | Append-only enforced via ORM listeners | `actor_id -> users.id (SET NULL)` | `actor_id`, `action`, `created_at`, `(action, created_at)`, `(resource_type, resource_id)`, `correlation_id` |

@@ -11,6 +11,8 @@ from .auth import (
 from .reliability import AuditLog, AuditLogImmutabilityError, OutboxEvent
 from .surveillance import (
     Camera,
+    CaseEventLink,
+    CaseRecord,
     EventRecord,
     EvidenceRecord,
     ReviewRecord,
@@ -22,6 +24,8 @@ __all__ = [
     "AuditLog",
     "AuditLogImmutabilityError",
     "Camera",
+    "CaseEventLink",
+    "CaseRecord",
     "EventRecord",
     "EvidenceRecord",
     "OutboxEvent",

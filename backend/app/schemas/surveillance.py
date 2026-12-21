@@ -260,3 +260,38 @@ class OutboxEventRead(BaseModel):
     delivered_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
+
+
+class CaseCreateRequest(BaseModel):
+    title: str = Field(min_length=3, max_length=200)
+    description: str = Field(default="", max_length=4000)
+    site_id: str = Field(default="default", min_length=1, max_length=128)
+    priority: str = Field(default="medium", pattern=r"^(low|medium|high|critical)$")
+    assigned_to_id: Optional[int] = Field(default=None, ge=1)
+    event_ids: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class CaseUpdateRequest(BaseModel):
+    title: Optional[str] = Field(default=None, min_length=3, max_length=200)
+    description: Optional[str] = Field(default=None, max_length=4000)
+    status: Optional[str] = Field(default=None, pattern=r"^(open|in_review|closed|archived)$")
+    priority: Optional[str] = Field(default=None, pattern=r"^(low|medium|high|critical)$")
+    assigned_to_id: Optional[int] = Field(default=None, ge=1)
+    metadata: Optional[dict[str, Any]] = None
+
+
+class CaseRead(BaseModel):
+    id: int
+    case_id: str
+    title: str
+    description: str
+    site_id: str
+    status: str
+    priority: str
+    assigned_to_id: Optional[int] = None
+    created_by_id: Optional[int] = None
+    event_ids: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+    updated_at: datetime

@@ -32,6 +32,8 @@ def test_alembic_upgrade_downgrade_roundtrip_and_schema_tables(tmp_path: Path):
             "refresh_token_sessions",
             "password_reset_tokens",
             "cameras",
+            "cases",
+            "case_events",
             "track_segments",
             "tracking_observations",
             "events",
@@ -42,6 +44,10 @@ def test_alembic_upgrade_downgrade_roundtrip_and_schema_tables(tmp_path: Path):
             "alembic_version",
         }
         assert expected.issubset(tables)
+
+        # Verify users.allowed_sites column from migration 0002
+        user_cols = {c["name"] for c in inspect(db_mgr.engine).get_columns("users")}
+        assert "allowed_sites" in user_cols
 
         # Privacy invariant: tracking_observations must NOT have an appearance_feature column
         obs_cols = {c["name"] for c in inspect(db_mgr.engine).get_columns("tracking_observations")}
@@ -73,6 +79,9 @@ def test_alembic_generates_valid_postgresql_offline_ddl(capsys):
 
     sql_output = capsys.readouterr().out
     assert "CREATE TABLE events" in sql_output
+    assert "CREATE TABLE cases" in sql_output
+    assert "CREATE TABLE case_events" in sql_output
+    assert "ADD COLUMN allowed_sites" in sql_output
     assert "CREATE TABLE audit_logs" in sql_output
     assert "CREATE TABLE outbox_events" in sql_output
     assert "CREATE TABLE tracking_observations" in sql_output

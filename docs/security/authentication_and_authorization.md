@@ -39,10 +39,17 @@ Server-side deny-by-default RBAC is enforced on every protected endpoint via `re
 
 | Role | Granted Permissions | Restrictions |
 |---|---|---|
-| **Admin** | All 19 permissions (`users:*`, `roles:*`, `cameras:*`, `observations:*`, `tracks:read`, `events:*`, `events:export`, `evidence:*`, `evidence:export`, `audit:read`, `vms:read`, `system:manage`) | Cannot self-delete or self-deactivate |
-| **Operator** | `cameras:read`, `observations:read`, `observations:write`, `tracks:read`, `events:read`, `events:write`, `evidence:write`, `vms:read` | Cannot manage users/roles/cameras, review events, export events, or view audit logs |
-| **Reviewer** | `cameras:read`, `tracks:read`, `events:read`, `events:review`, `evidence:read` | Cannot ingest or export events, manage users/roles/cameras, or view audit logs |
-| **Exporter** | `cameras:read`, `tracks:read`, `events:read`, `events:export`, `evidence:read`, `evidence:export` | Audited metadata export only (`GET /api/v1/events/export`, excluding appearance features); cannot submit reviews or manage users/roles |
-| **Viewer** | `cameras:read`, `tracks:read`, `events:read` | Strictly read-only; cannot write, review, export, view evidence, or view audit logs |
+| **Admin** | All 21 permissions (`users:*`, `roles:*`, `cameras:*`, `observations:*`, `tracks:read`, `events:*`, `events:export`, `cases:*`, `evidence:*`, `evidence:export`, `audit:read`, `vms:read`, `system:manage`) | Cannot self-delete or self-deactivate; unrestricted across sites |
+| **Operator** | `cameras:read`, `observations:read`, `observations:write`, `tracks:read`, `events:read`, `events:write`, `cases:read`, `cases:write`, `evidence:write`, `vms:read` | Cannot manage users/roles/cameras, review events, export events, or view audit logs |
+| **Reviewer** | `cameras:read`, `tracks:read`, `events:read`, `events:review`, `cases:read`, `cases:write`, `evidence:read` | Cannot ingest or export events, manage users/roles/cameras, or view audit logs |
+| **Exporter** | `cameras:read`, `tracks:read`, `events:read`, `events:export`, `cases:read`, `evidence:read`, `evidence:export` | Audited metadata export only (`GET /api/v1/events/export`, excluding appearance features); cannot submit reviews or manage users/roles |
+| **Viewer** | `cameras:read`, `tracks:read`, `events:read`, `cases:read` | Strictly read-only; cannot write, review, export, view evidence, or view audit logs |
 
-Self-registration (`POST /api/v1/auth/register`) assigns **only** the least-privilege `Viewer` role. Only `Admin` (`roles:write`) can create roles or change user role assignments. In `SENTINEL_ENV=production`, both weak/placeholder `SENTINEL_JWT_SECRET_KEY` values and `SENTINEL_VMS_ADAPTER=mock` are rejected at startup.
+Self-registration (`POST /api/v1/auth/register`) assigns **only** the least-privilege `Viewer` role. Only `Admin` (`roles:write`) can create roles or change user role assignments.
+
+### Site-Scoped Authorization (`allowed_sites`)
+Users may optionally be assigned a site allowlist (`users.allowed_sites`, configured by `Admin` via `POST /api/v1/users` or `PATCH /api/v1/users/{id}`):
+- `allowed_sites = null` (default): backward-compatible unrestricted site access.
+- `allowed_sites = ["site_north"]`: non-admin users are strictly confined server-side to listed sites across `/api/v1/cases`, `/api/v1/events`, `/api/v1/events/export`, `/api/v1/events/{id}/timeline`, `/api/v1/events/{id}/review`, and `/api/v1/evidence/*`. Requests targeting unauthorized sites return HTTP `403` (`error.code == "site_access_denied"`).
+
+In `SENTINEL_ENV=production`, both weak/placeholder `SENTINEL_JWT_SECRET_KEY` values and `SENTINEL_VMS_ADAPTER=mock` are rejected at startup.

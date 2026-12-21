@@ -47,15 +47,20 @@ All endpoints below are **implemented and verified in automated tests** on `/api
 | `GET` | `/api/v1/tracks` | List camera/epoch-scoped track segments | `tracks:read` | `camera_id`, `tracker_epoch`, `limit`, `offset` | DB |
 | `GET` | `/api/v1/tracks/{track_identifier}` | Single track segment detail | `tracks:read` | — | DB |
 | `POST` | `/api/v1/events` | Idempotent `RuleEvent` ingestion (`201` new / `200` replay) | `events:write` | — | DB + Outbox |
-| `GET` | `/api/v1/events` | List events | `events:read` | `site_id`, `camera_id`, `event_type`, `review_state`, `zone_id`, `created_after`, `created_before`, `limit`, `offset` | DB |
-| `GET` | `/api/v1/events/export` | Audited event metadata export (`Admin` / `Exporter`) | `events:export` | `site_id`, `camera_id`, `event_type`, `review_state`, `zone_id`, `created_after`, `created_before`, `limit` | DB |
-| `GET` | `/api/v1/events/{event_identifier}` | Single event detail (by numeric ID or `event_id`) | `events:read` | — | DB |
-| `GET` | `/api/v1/events/{event_identifier}/timeline` | Full review context: event + segment + reviews + evidence* | `events:read` (*evidence requires `evidence:read`) | — | DB |
-| `POST` | `/api/v1/events/{event_identifier}/review` | Submit human review decision (`pending`/`confirmed`/`rejected`/`uncertain`) | `events:review` | — | DB + Outbox |
+| `GET` | `/api/v1/events` | List events (filtered by `allowed_sites`) | `events:read` | `site_id`, `camera_id`, `event_type`, `review_state`, `zone_id`, `created_after`, `created_before`, `limit`, `offset` | DB |
+| `GET` | `/api/v1/events/export` | Audited event metadata export (`Admin` / `Exporter`; site-scoped) | `events:export` | `site_id`, `camera_id`, `event_type`, `review_state`, `zone_id`, `created_after`, `created_before`, `limit` | DB |
+| `GET` | `/api/v1/events/{event_identifier}` | Single event detail (site-scoped) | `events:read` | — | DB |
+| `GET` | `/api/v1/events/{event_identifier}/timeline` | Full review context: event + segment + reviews + evidence* (site-scoped) | `events:read` (*evidence requires `evidence:read`) | — | DB |
+| `POST` | `/api/v1/cases` | Create investigation case scoped to `site_id` with optional `event_ids` | `cases:write` | — | DB |
+| `GET` | `/api/v1/cases` | List permitted cases (filtered by `allowed_sites`) | `cases:read` | `site_id`, `status`, `priority`, `assigned_to_id`, `limit`, `offset` | DB |
+| `GET` | `/api/v1/cases/{case_identifier}` | Single case detail with linked `event_ids` (site-scoped) | `cases:read` | — | DB |
+| `PATCH` | `/api/v1/cases/{case_identifier}` | Update case title, description, status, priority, assignee | `cases:write` | — | DB |
+| `POST` | `/api/v1/cases/{case_identifier}/events/{event_identifier}` | Link event to case (enforces same-site isolation) | `cases:write` | — | DB |
+| `POST` | `/api/v1/events/{event_identifier}/review` | Submit human review decision (`pending`/`confirmed`/`rejected`/`uncertain`; site-scoped) | `events:review` | — | DB + Outbox |
 | `GET` | `/api/v1/reviews` | List review records | `events:read` | `event_id`, `reviewer_id`, `limit`, `offset` | DB |
 | `GET` | `/api/v1/reviews/{review_id}` | Single review record | `events:read` | — | DB |
-| `GET` | `/api/v1/events/{event_identifier}/evidence` | List evidence references for an event (audited) | `evidence:read` | — | DB + Storage adapter |
-| `GET` | `/api/v1/evidence/{evidence_identifier}` | Resolve single evidence metadata (audited; checks expiry) | `evidence:read` | — | DB + Storage adapter |
+| `GET` | `/api/v1/events/{event_identifier}/evidence` | List evidence references for an event (audited; site-scoped) | `evidence:read` | — | DB + Storage adapter |
+| `GET` | `/api/v1/evidence/{evidence_identifier}` | Resolve single evidence metadata (audited; checks expiry & site scope) | `evidence:read` | — | DB + Storage adapter |
 | `POST` | `/api/v1/evidence/metadata` | Register evidence metadata (path-validated) | `evidence:write` | — | DB + Storage adapter |
 | `GET` | `/api/v1/audit-logs` | Read append-only audit logs | `audit:read` | `actor_id`, `action`, `resource_type`, `result`, `limit`, `offset` | DB |
 | `GET` | `/api/v1/outbox` | Inspect outbox delivery queue (`failed`/`dead_letter` visibility) | `system:manage` | `status`, `limit`, `offset` | DB |
@@ -249,3 +254,39 @@ curl -sS "$BASE/audit-logs?action=event.review&limit=20&offset=0" \
 curl -sS "$BASE/events/export?site_id=hq&limit=100" \
   -H "Authorization: Bearer $EXPORTER_TOKEN"
 ```
+
+### I. Create & Retrieve a Site-Scoped Case
+```bash
+curl -sS -X POST "$BASE/cases" \
+  -H "Authorization: Bearer $REVIEWER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "title": "Entry Zone Dwell Investigation",
+    "description": "Linked from Person 2 dwell event",
+    "site_id": "hq",
+    "priority": "high",
+    "event_ids": ["evt-zone_dwell-8a1f3c9d0b2e4a71"]
+  }'
+
+curl -sS "$BASE/cases?site_id=hq&status=open&limit=20&offset=0" \
+  -H "Authorization: Bearer $REVIEWER_TOKEN"
+```
+Representative creation response (`201 Created`):
+```json
+{
+  "id": 1,
+  "case_id": "case-4f2a8c1b9e03d712",
+  "title": "Entry Zone Dwell Investigation",
+  "description": "Linked from Person 2 dwell event",
+  "site_id": "hq",
+  "status": "open",
+  "priority": "high",
+  "assigned_to_id": null,
+  "created_by_id": 3,
+  "event_ids": ["evt-zone_dwell-8a1f3c9d0b2e4a71"],
+  "metadata": {},
+  "created_at": "2026-12-21T20:03:00+00:00",
+  "updated_at": "2026-12-21T20:03:00+00:00"
+}
+```
+*(If a non-admin user has `allowed_sites` restricted to `["site_a"]`, requesting a case or event in `site_b` returns `403` with `error.code == "site_access_denied"`.)*

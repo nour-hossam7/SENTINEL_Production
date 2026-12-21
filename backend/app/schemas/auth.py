@@ -110,5 +110,6 @@ class CurrentUserResponse(BaseModel):
     mfa_enabled: bool
     roles: list[str]
     permissions: list[str]
+    allowed_sites: Optional[list[str]] = None
     created_at: datetime
     last_login_at: Optional[datetime] = None
