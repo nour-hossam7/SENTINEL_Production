@@ -64,6 +64,75 @@ def verify_h264_encoder() -> tuple[bool, str]:
         return False, f"FFmpeg check failed: {exc}"
 
 
+def validate_project_configs(root: Path = PROJECT_ROOT) -> list[dict]:
+    """Validate project YAML and JSON configuration files."""
+    import yaml
+    from live_bridge import read_config
+    from site_security import load_site
+
+    results: list[dict] = []
+
+    byte_path = root / "configs" / "custom_bytetrack.yaml"
+    try:
+        data = yaml.safe_load(byte_path.read_text(encoding="utf-8"))
+        ok = isinstance(data, dict) and data.get("tracker_type") == "bytetrack" and int(data.get("track_buffer", 0)) > 0
+        results.append({
+            "config": "configs/custom_bytetrack.yaml",
+            "ok": ok,
+            "detail": f"tracker_type={data.get('tracker_type')}, track_buffer={data.get('track_buffer')}" if ok else "invalid ByteTrack YAML",
+        })
+    except Exception as exc:
+        results.append({"config": "configs/custom_bytetrack.yaml", "ok": False, "detail": str(exc)})
+
+    bot_path = root / "configs" / "custom_botsort.yaml"
+    try:
+        data = yaml.safe_load(bot_path.read_text(encoding="utf-8"))
+        ok = isinstance(data, dict) and data.get("tracker_type") == "botsort"
+        results.append({
+            "config": "configs/custom_botsort.yaml",
+            "ok": ok,
+            "detail": f"tracker_type={data.get('tracker_type')}, with_reid={data.get('with_reid')}" if ok else "invalid BoT-SORT YAML",
+        })
+    except Exception as exc:
+        results.append({"config": "configs/custom_botsort.yaml", "ok": False, "detail": str(exc)})
+
+    site_path = root / "configs" / "site_example.json"
+    try:
+        site = load_site(site_path)
+        results.append({
+            "config": "configs/site_example.json",
+            "ok": site is not None,
+            "detail": f"{len(site['cameras'])} cameras, {len(site['transitions'])} transitions" if site else "empty",
+        })
+    except Exception as exc:
+        results.append({"config": "configs/site_example.json", "ok": False, "detail": str(exc)})
+
+    live_path = root / "configs" / "live_cameras.example.json"
+    try:
+        cfg = read_config(live_path)
+        results.append({
+            "config": "configs/live_cameras.example.json",
+            "ok": True,
+            "detail": f"{len(cfg['sources'])} sources, queue={cfg['ingestion'].get('queue_capacity')}",
+        })
+    except Exception as exc:
+        results.append({"config": "configs/live_cameras.example.json", "ok": False, "detail": str(exc)})
+
+    manifest_path = root / "configs" / "model_manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        ok = isinstance(manifest, dict) and manifest.get("schema_version") == 1 and bool(manifest.get("models"))
+        results.append({
+            "config": "configs/model_manifest.json",
+            "ok": ok,
+            "detail": f"schema_version={manifest.get('schema_version')}, models={len(manifest.get('models', []))}" if ok else "invalid manifest schema",
+        })
+    except Exception as exc:
+        results.append({"config": "configs/model_manifest.json", "ok": False, "detail": str(exc)})
+
+    return results
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     print(f"SENTINEL Person 1 & Environment Preflight (Python {sys.version.split()[0]})")
@@ -76,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         "torch",
         "torchvision",
         "imageio_ffmpeg",
+        "psutil",
         "PIL",
         "pytest",
     )
@@ -111,6 +181,14 @@ def main(argv: list[str] | None = None) -> int:
     enc_ok, enc_detail = verify_h264_encoder()
     print(f"  [{'OK' if enc_ok else 'WARN'}] H.264 encoder: {enc_detail}")
 
+    print("Configuration validation:")
+    configs_ok = True
+    for item in validate_project_configs():
+        status = "OK" if item["ok"] else "FAIL"
+        if not item["ok"]:
+            configs_ok = False
+        print(f"  [{status}] {item['config']}: {item['detail']}")
+
     print("Model manifest & checksum verification:")
     manifest_ok = True
     for item in verify_model_manifest():
@@ -136,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("Tip: pass your extracted dataset folder (e.g., data\\CITIC) to verify videos.")
 
-    return 0 if (core_ok and manifest_ok) else 1
+    return 0 if (core_ok and configs_ok and manifest_ok) else 1
 
 
 if __name__ == "__main__":

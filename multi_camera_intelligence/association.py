@@ -41,7 +41,8 @@ def compute_appearance_similarity(
         if denom <= 0.0:
             return None
         cos_sim = float(np.clip(np.dot(a, b) / denom, -1.0, 1.0))
-        return round((cos_sim + 1.0) / 2.0, 6) if cos_sim < 0 else round(cos_sim, 6)
+        # Monotonic mapping into [0, 1]: anti-correlated embeddings score 0.0.
+        return round(max(0.0, cos_sim), 6)
     return float(np.clip(1.0 - cv2.compareHist(a, b, cv2.HISTCMP_BHATTACHARYYA), 0.0, 1.0))
 
 
@@ -67,6 +68,9 @@ class AssociationConfig:
     transition_rules: Optional[dict[tuple[str, str], dict[str, Any]]] = None
     require_no_coverage_gap_for_confirm: bool = False
     coverage_gap_confirm_penalty: float = 0.05
+    min_segment_samples_for_confirm: int = 1
+    zone_mismatch_penalty: float = 0.10
+    require_zone_match_for_confirm: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -75,6 +79,14 @@ class AssociationConfig:
                 f"{src}->{dst}": rule for (src, dst), rule in self.transition_rules.items()
             }
         return payload
+
+
+def _point_in_zone(point: Any, zone_xyxy: Any) -> Optional[bool]:
+    if point is None or zone_xyxy is None or len(point) != 2 or len(zone_xyxy) != 4:
+        return None
+    px, py = float(point[0]), float(point[1])
+    x1, y1, x2, y2 = (float(v) for v in zone_xyxy)
+    return x1 <= px <= x2 and y1 <= py <= y2
 
 
 def _extract_clock_uncertainty_ms(
@@ -142,7 +154,8 @@ def associate_track_segments(
     Returns a dictionary containing:
       - mapping: dict[segment_key, global_id] (only confirmed links share a global_id)
       - candidates: list of candidate link records with explicit `outcome` in
-        {"confirmed", "rejected", "uncertain"}, scores, uncertainty, and evidence_refs
+        {"confirmed", "rejected", "uncertain"}, scores, uncertainty, decision thresholds,
+        decision reasons, and evidence_refs
       - unlinked_segments: list of segment keys that were not merged with another segment
       - summary: counts by outcome (confirmed, uncertain, rejected, total_candidates, groups)
     """
@@ -183,6 +196,15 @@ def associate_track_segments(
     for pair, rule in rules.items():
         if rule.get("overlapping_views"):
             allowed_overlap.add(tuple(pair))
+
+    threshold_snapshot = {
+        "confirm_score_min": cfg.confirm_score_min,
+        "confirm_appearance_min": cfg.confirm_appearance_min,
+        "uncertain_score_min": cfg.uncertain_score_min,
+        "reject_appearance_min": cfg.reject_appearance_min,
+        "ambiguity_margin": cfg.ambiguity_margin,
+        "max_clock_uncertainty_ms": cfg.max_clock_uncertainty_ms,
+    }
 
     candidates: list[dict[str, Any]] = []
     for a in tracklets:
@@ -234,6 +256,31 @@ def associate_track_segments(
                 if gap > max(cfg.max_gap_sec * 2.0, 60.0):
                     continue
 
+            # Optional entry/exit zone compatibility when rule defines exit_zone / entry_zone.
+            zone_compatible: Optional[bool] = None
+            if cfg.mode == "full" and rule:
+                exit_check = _point_in_zone(a.get("end_foot"), rule.get("exit_zone"))
+                entry_check = _point_in_zone(b.get("start_foot"), rule.get("entry_zone"))
+                checks = [c for c in (exit_check, entry_check) if c is not None]
+                if checks:
+                    zone_compatible = all(checks)
+                    if not zone_compatible:
+                        reasons.append("entry_exit_zone_mismatch")
+
+            # Short or incomplete segment quality check.
+            short_or_incomplete = False
+            if cfg.mode == "full":
+                a_samples = int(a.get("samples", cfg.min_segment_samples_for_confirm))
+                b_samples = int(b.get("samples", cfg.min_segment_samples_for_confirm))
+                if (
+                    a_samples < cfg.min_segment_samples_for_confirm
+                    or b_samples < cfg.min_segment_samples_for_confirm
+                    or a.get("coverage_state") == "partial"
+                    or b.get("coverage_state") == "partial"
+                ):
+                    short_or_incomplete = True
+                    reasons.append("short_or_incomplete_segment")
+
             appearance = compute_appearance_similarity(
                 a.get("end_feature") if a.get("end_feature") is not None else a.get("feature"),
                 b.get("start_feature") if b.get("start_feature") is not None else b.get("feature"),
@@ -263,15 +310,33 @@ def associate_track_segments(
             has_coverage_gap = bool(overlapping_gaps)
 
             # Build clip evidence references for both source and target segments.
-            src_locator = locators.get(a["camera"], f"{a['camera']}.mp4")
-            dst_locator = locators.get(b["camera"], f"{b['camera']}.mp4")
+            # When no real recording locator was supplied, mark status as unavailable rather than fabricating.
+            src_locator = locators.get(a["camera"])
+            dst_locator = locators.get(b["camera"])
             evidence_refs = [
-                build_evidence_ref(a["camera"], src_locator, a_start, a_end).to_dict(),
-                build_evidence_ref(b["camera"], dst_locator, b_start, b_end).to_dict(),
+                build_evidence_ref(
+                    a["camera"],
+                    src_locator,
+                    a_start,
+                    a_end,
+                    start_frame=a.get("start_frame"),
+                    end_frame=a.get("end_frame"),
+                ).to_dict(),
+                build_evidence_ref(
+                    b["camera"],
+                    dst_locator,
+                    b_start,
+                    b_end,
+                    start_frame=b.get("start_frame"),
+                    end_frame=b.get("end_frame"),
+                ).to_dict(),
             ]
+
+            transition_compatible = (not hard_rejected) and (zone_compatible is not False)
 
             if appearance is None:
                 # Insufficient visual evidence -> explicit uncertain outcome, never confirmed.
+                cand_reasons = reasons + ["missing_appearance_feature"]
                 candidates.append({
                     "source": a["key"],
                     "target": b["key"],
@@ -286,11 +351,15 @@ def associate_track_segments(
                     "coverage_gap_overlapping": has_coverage_gap,
                     "overlapping_gaps": overlapping_gaps,
                     "world_distance": None if world_distance is None else round(world_distance, 2),
+                    "zone_compatible": zone_compatible,
+                    "transition_compatible": transition_compatible,
                     "score": None,
+                    "decision_threshold": dict(threshold_snapshot),
                     "eligible": False,
                     "outcome": "rejected" if hard_rejected else "uncertain",
-                    "status": "rejected_speed" if hard_rejected else "insufficient_evidence",
-                    "reasons": reasons + ["missing_appearance_feature"],
+                    "status": "rejected_world_speed" if hard_rejected else "insufficient_evidence",
+                    "reasons": cand_reasons,
+                    "decision_reason": "; ".join(cand_reasons),
                     "topology_verified": bool(rule),
                     "identity_verified": False,
                     "evidence_refs": evidence_refs,
@@ -304,9 +373,13 @@ def associate_track_segments(
                 if has_coverage_gap and cfg.coverage_gap_confirm_penalty > 0:
                     score = max(0.0, score - cfg.coverage_gap_confirm_penalty)
                     reasons.append("coverage_gap_in_handoff")
+                if zone_compatible is False and cfg.zone_mismatch_penalty > 0:
+                    score = max(0.0, score - cfg.zone_mismatch_penalty)
 
             if uncertainty_exceeds_tol:
                 reasons.append("clock_uncertainty_exceeds_tolerance")
+
+            zone_blocks_confirm = cfg.require_zone_match_for_confirm and (zone_compatible is False)
 
             if hard_rejected:
                 eligible = False
@@ -315,6 +388,8 @@ def associate_track_segments(
             elif (
                 not uncertainty_exceeds_tol
                 and not (cfg.require_no_coverage_gap_for_confirm and has_coverage_gap)
+                and not zone_blocks_confirm
+                and not short_or_incomplete
                 and appearance >= cfg.confirm_appearance_min
                 and score >= cfg.confirm_score_min
             ):
@@ -331,6 +406,10 @@ def associate_track_segments(
                     status = "uncertain_clock_tolerance"
                 elif cfg.require_no_coverage_gap_for_confirm and has_coverage_gap:
                     status = "uncertain_coverage_gap"
+                elif zone_blocks_confirm:
+                    status = "uncertain_zone_mismatch"
+                elif short_or_incomplete:
+                    status = "uncertain_short_segment"
                 else:
                     status = "uncertain_score_band"
                     reasons.append("score_in_uncertain_band")
@@ -339,6 +418,12 @@ def associate_track_segments(
                 outcome = "rejected"
                 status = "low_score"
                 reasons.append("below_rejection_threshold")
+
+            decision_reason = (
+                "; ".join(reasons)
+                if reasons
+                else f"meets confirmation thresholds (score={score:.3f} >= {cfg.confirm_score_min:.3f})"
+            )
 
             candidates.append({
                 "source": a["key"],
@@ -354,11 +439,15 @@ def associate_track_segments(
                 "coverage_gap_overlapping": has_coverage_gap,
                 "overlapping_gaps": overlapping_gaps,
                 "world_distance": None if world_distance is None else round(world_distance, 2),
+                "zone_compatible": zone_compatible,
+                "transition_compatible": transition_compatible,
                 "score": round(float(score), 4),
+                "decision_threshold": dict(threshold_snapshot),
                 "eligible": eligible,
                 "outcome": outcome,
                 "status": status,
                 "reasons": reasons,
+                "decision_reason": decision_reason,
                 "topology_verified": bool(rule),
                 "identity_verified": False,
                 "evidence_refs": evidence_refs,
@@ -383,6 +472,7 @@ def associate_track_segments(
             row["status"] = "ambiguous"
             if "rival_within_ambiguity_margin" not in row["reasons"]:
                 row["reasons"].append("rival_within_ambiguity_margin")
+            row["decision_reason"] = "; ".join(row["reasons"])
 
     # Greedy one-to-one, acyclic, temporally consistent linking on confirmed candidates only.
     parent = {t["key"]: t["key"] for t in tracklets}
@@ -427,17 +517,20 @@ def associate_track_segments(
             row["outcome"] = "rejected"
             row["status"] = "rejected_one_to_one"
             row["reasons"].append("one_to_one_constraint")
+            row["decision_reason"] = "; ".join(row["reasons"])
             continue
         ra, rb = find(row["source"]), find(row["target"])
         if ra == rb:
             row["outcome"] = "rejected"
             row["status"] = "rejected_cycle"
             row["reasons"].append("cycle_prevention")
+            row["decision_reason"] = "; ".join(row["reasons"])
             continue
         if has_temporal_conflict(groups[ra], groups[rb]):
             row["outcome"] = "rejected"
             row["status"] = "rejected_temporal_conflict"
             row["reasons"].append("temporal_conflict_in_group")
+            row["decision_reason"] = "; ".join(row["reasons"])
             continue
         parent[rb] = ra
         groups[ra].extend(groups.pop(rb))

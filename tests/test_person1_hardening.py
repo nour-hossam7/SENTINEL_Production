@@ -367,9 +367,21 @@ def test_atomic_json_retries_transient_windows_permission_error(tmp_path, monkey
     assert json.loads(target.read_text(encoding="utf-8")) == {"version": 1, "ok": True}
 
 
-def test_streamlit_app_renders_cleanly_with_apptest():
+def test_streamlit_app_renders_cleanly_with_apptest(tmp_path, monkeypatch):
     apptest_mod = pytest.importorskip("streamlit.testing.v1")
-    app_file = Path(__file__).resolve().parents[1] / "app.py"
+    repo_root = Path(__file__).resolve().parents[1]
+    real_capture1 = repo_root / "data" / "CITIC" / "capture1"
+    if not real_capture1.is_dir() or not list(real_capture1.glob("*.mp4")):
+        cap_dir = tmp_path / "capture1"
+        cap_dir.mkdir(parents=True)
+        for cam in ("HallWide", "PC", "PF"):
+            writer = cv2.VideoWriter(str(cap_dir / f"{cam}.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (64, 48))
+            assert writer.isOpened()
+            for _ in range(5):
+                writer.write(np.zeros((48, 64, 3), dtype=np.uint8))
+            writer.release()
+        monkeypatch.setenv("CITIC_DATASET_PATH", str(tmp_path))
+    app_file = repo_root / "app.py"
     at = apptest_mod.AppTest.from_file(str(app_file), default_timeout=30)
     at.run()
     assert not at.exception

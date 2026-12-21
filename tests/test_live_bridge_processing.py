@@ -83,6 +83,7 @@ def install_finite_capture_factory(monkeypatch, counts, markers=None):
 def test_slow_camera_processing_does_not_delay_other_camera(tmp_path, monkeypatch):
     config = make_config(tmp_path, ["A", "B"])
     install_finite_capture_factory(monkeypatch, {"A": 6, "B": 6})
+    a_started = threading.Event()
     release_a = threading.Event()
     b_finished = threading.Event()
     calls = {"A": 0, "B": 0}
@@ -94,6 +95,7 @@ def test_slow_camera_processing_does_not_delay_other_camera(tmp_path, monkeypatc
                 calls[camera] += 1
                 camera_calls = calls[camera]
             if camera == "A" and camera_calls == 1:
+                a_started.set()
                 release_a.wait(3)
             if camera == "B" and camera_calls == 6:
                 b_finished.set()
@@ -113,6 +115,7 @@ def test_slow_camera_processing_does_not_delay_other_camera(tmp_path, monkeypatc
     bridge_thread = threading.Thread(target=run)
     bridge_thread.start()
     try:
+        assert a_started.wait(2), "camera A should begin frame 1 and block"
         assert b_finished.wait(2), "camera B should finish while camera A is blocked"
         with calls_lock:
             assert calls["A"] == 1

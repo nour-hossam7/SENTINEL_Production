@@ -136,6 +136,7 @@ def evaluate_tracking_continuity(
 
     total_confirmed = true_confirmed + false_confirmed
     false_merge_rate = (false_confirmed / total_confirmed) if total_confirmed > 0 else 0.0
+    association_precision = (true_confirmed / total_confirmed) if total_confirmed > 0 else None
     impure_groups = sum(1 for gts in pred_gt_sets.values() if len(gts) > 1)
 
     # Journey-level Track Continuity & Splits.
@@ -151,6 +152,17 @@ def evaluate_tracking_continuity(
     } | {
         (str(c["target"]), str(c["source"])) for c in confirmed_links
     }
+
+    # Count all segments left in singleton predicted groups.
+    pred_group_counts: dict[str, int] = defaultdict(int)
+    for seg in labeled_segments:
+        pid = str(predicted_mapping.get(str(seg["key"]), f"UNLINKED:{seg['key']}"))
+        pred_group_counts[pid] += 1
+    total_unlinked_segments = sum(
+        1
+        for seg in labeled_segments
+        if pred_group_counts[str(predicted_mapping.get(str(seg["key"]), f"UNLINKED:{seg['key']}"))] == 1
+    )
 
     for gt_id, segs in gt_segments.items():
         ordered = sorted(segs, key=lambda s: (float(s["start"]), str(s["key"])))
@@ -183,13 +195,25 @@ def evaluate_tracking_continuity(
     continuity_rate = (
         complete_journeys_linked / multi_segment_journeys
         if multi_segment_journeys > 0
-        else 1.0
+        else (0.0 if not labeled_segments else 1.0)
     )
     handoff_recall = (
         confirmed_true_handoffs / total_true_handoffs
         if total_true_handoffs > 0
-        else 1.0
+        else (0.0 if not labeled_segments else 1.0)
     )
+    association_recall = (
+        true_confirmed / total_true_handoffs
+        if total_true_handoffs > 0
+        else None
+    )
+    if association_precision is not None and association_recall is not None and (association_precision + association_recall) > 0:
+        association_f1: Optional[float] = 2.0 * association_precision * association_recall / (association_precision + association_recall)
+    elif association_precision is not None and association_recall is not None:
+        association_f1 = 0.0
+    else:
+        association_f1 = None
+
     accepted_link_coverage = (
         total_confirmed / total_true_handoffs
         if total_true_handoffs > 0
@@ -217,9 +241,13 @@ def evaluate_tracking_continuity(
         "false_confirmed_links": false_confirmed,
         "true_confirmed_links": true_confirmed,
         "total_confirmed_links": total_confirmed,
+        "association_precision": round(association_precision, 4) if association_precision is not None else None,
+        "association_recall": round(association_recall, 4) if association_recall is not None else None,
+        "association_f1": round(association_f1, 4) if association_f1 is not None else None,
         "impure_global_groups": impure_groups,
         "uncertain_candidates": len(uncertain_links),
         "rejected_candidates": len(rejected_links),
+        "unlinked_segments": total_unlinked_segments,
         "accepted_link_coverage": round(accepted_link_coverage, 4),
         "missed_segments": total_missed_segments,
         "upstream_missed_segments": len(upstream_missed),
@@ -235,8 +263,9 @@ def evaluate_event_detection(
     *,
     match_window_sec: float = 2.0,
     total_camera_hours: Optional[float] = None,
+    coverage_gaps: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Evaluate event detection Precision, Recall, F1, and false alerts/camera-hour.
+    """Evaluate event detection Precision, Recall, F1, boundary accuracy, duplicates, and gap violations.
 
     Matches predicted events one-to-one against ground-truth events sharing the
     same `(event_type, camera_id, zone_id)` whose observed start times are within
@@ -245,6 +274,8 @@ def evaluate_event_detection(
     used_gt: set[int] = set()
     matched_pairs: list[dict[str, Any]] = []
     false_positives: list[dict[str, Any]] = []
+    duplicate_events = 0
+    seen_event_ids: set[str] = set()
 
     def _bounds(ev: dict[str, Any]) -> tuple[float, float]:
         interval = ev.get("observed_interval") or {}
@@ -252,38 +283,88 @@ def evaluate_event_detection(
         end = interval.get("end_sec", ev.get("end_sec", start))
         return float(start), float(end)
 
-    for pred in predicted_events:
+    def _temporal_iou(a_start: float, a_end: float, b_start: float, b_end: float) -> float:
+        inter = max(0.0, min(a_end, b_end) - max(a_start, b_start))
+        union = max(a_end, b_end) - min(a_start, b_start)
+        if union <= 0.0:
+            return 1.0 if abs(a_start - b_start) <= 1e-6 else 0.0
+        return inter / union
+
+    def _matches_gt(pred: dict[str, Any], gt: dict[str, Any]) -> tuple[bool, float, float, float]:
         p_type = str(pred.get("event_type") or pred.get("type") or "")
         p_cam = str(pred.get("camera_id") or pred.get("camera") or "")
         p_zone = pred.get("zone_id")
+        g_type = str(gt.get("event_type") or gt.get("type") or "")
+        g_cam = str(gt.get("camera_id") or gt.get("camera") or "")
+        g_zone = gt.get("zone_id")
+        if p_type != g_type or p_cam != g_cam or p_zone != g_zone:
+            return False, float("inf"), float("inf"), 0.0
         p_start, p_end = _bounds(pred)
+        g_start, g_end = _bounds(gt)
+        intervals_overlap = p_start <= (g_end + match_window_sec) and p_end >= (g_start - match_window_sec)
+        start_dist = abs(p_start - g_start)
+        end_dist = abs(p_end - g_end)
+        tiou = _temporal_iou(p_start, p_end, g_start, g_end)
+        return (intervals_overlap or start_dist <= match_window_sec), start_dist, end_dist, tiou
+
+    for pred in predicted_events:
+        ev_id = str(pred.get("event_id") or "")
+        is_duplicate_id = bool(ev_id and ev_id in seen_event_ids)
+        if ev_id:
+            seen_event_ids.add(ev_id)
 
         best_idx = None
         best_dist = float("inf")
+        best_end_dist = float("inf")
+        best_tiou = 0.0
+        matched_already_used_gt = False
+
         for idx, gt in enumerate(ground_truth_events):
+            ok, start_dist, end_dist, tiou = _matches_gt(pred, gt)
+            if not ok:
+                continue
             if idx in used_gt:
+                matched_already_used_gt = True
                 continue
-            g_type = str(gt.get("event_type") or gt.get("type") or "")
-            g_cam = str(gt.get("camera_id") or gt.get("camera") or "")
-            g_zone = gt.get("zone_id")
-            if p_type != g_type or p_cam != g_cam or p_zone != g_zone:
-                continue
-            g_start, g_end = _bounds(gt)
-            intervals_overlap = p_start <= (g_end + match_window_sec) and p_end >= (g_start - match_window_sec)
-            start_dist = abs(p_start - g_start)
-            if (intervals_overlap or start_dist <= match_window_sec) and start_dist < best_dist:
+            if start_dist < best_dist:
                 best_dist = start_dist
+                best_end_dist = end_dist
+                best_tiou = tiou
                 best_idx = idx
 
-        if best_idx is not None:
+        if best_idx is not None and not is_duplicate_id:
             used_gt.add(best_idx)
             matched_pairs.append({
                 "predicted_event_id": pred.get("event_id"),
                 "gt_index": best_idx,
                 "start_error_sec": round(best_dist, 3),
+                "end_error_sec": round(best_end_dist, 3),
+                "temporal_iou": round(best_tiou, 4),
             })
         else:
+            if is_duplicate_id or matched_already_used_gt:
+                duplicate_events += 1
             false_positives.append(pred)
+
+    # Check if any predicted event erroneously overlaps a declared coverage gap.
+    gap_violations = 0
+    if coverage_gaps:
+        for pred in predicted_events:
+            p_cam = str(pred.get("camera_id") or pred.get("camera") or "")
+            p_start, p_end = _bounds(pred)
+            for gap in coverage_gaps:
+                g_cam = str(gap.get("camera_id") or gap.get("camera") or "")
+                if g_cam != p_cam:
+                    continue
+                gs = gap.get("start_sec", gap.get("start_timestamp"))
+                ge = gap.get("end_sec", gap.get("end_timestamp"))
+                if gs is None:
+                    continue
+                gs_f = float(gs)
+                ge_f = float(ge) if ge is not None else float("inf")
+                if gs_f <= p_end and ge_f >= p_start:
+                    gap_violations += 1
+                    break
 
     tp = len(matched_pairs)
     fp = len(false_positives)
@@ -296,6 +377,23 @@ def evaluate_event_detection(
         if total_camera_hours is not None and total_camera_hours > 0
         else None
     )
+    duplicate_rate = (duplicate_events / len(predicted_events)) if predicted_events else 0.0
+    mean_start_err = (
+        round(float(np.mean([p["start_error_sec"] for p in matched_pairs])), 3)
+        if matched_pairs
+        else None
+    )
+    mean_end_err = (
+        round(float(np.mean([p["end_error_sec"] for p in matched_pairs])), 3)
+        if matched_pairs
+        else None
+    )
+    mean_tiou = (
+        round(float(np.mean([p["temporal_iou"] for p in matched_pairs])), 4)
+        if matched_pairs
+        else None
+    )
+
     return {
         "tp": tp,
         "fp": fp,
@@ -305,8 +403,102 @@ def evaluate_event_detection(
         "f1": round(f1, 4),
         "match_window_sec": match_window_sec,
         "false_alerts_per_camera_hour": false_alerts_per_cam_hr,
+        "duplicate_events": duplicate_events,
+        "duplicate_event_rate": round(duplicate_rate, 4),
+        "boundary_accuracy": {
+            "mean_start_error_sec": mean_start_err,
+            "mean_end_error_sec": mean_end_err,
+            "mean_temporal_iou": mean_tiou,
+        },
+        "gap_violation_count": gap_violations,
+        "matched_pairs": matched_pairs,
         "predicted_total": len(predicted_events),
         "ground_truth_total": len(ground_truth_events),
+    }
+
+
+def verify_no_split_leakage(
+    calibration_gt: dict[str, Any],
+    holdout_gt: dict[str, Any],
+) -> None:
+    """Raise ValueError if calibration and holdout share any segment keys or person IDs."""
+    shared_keys = set(calibration_gt.keys()) & set(holdout_gt.keys())
+    if shared_keys:
+        raise ValueError(
+            f"Data leakage detected: {len(shared_keys)} segment keys appear in both calibration and holdout."
+        )
+    shared_people = {str(v) for v in calibration_gt.values()} & {str(v) for v in holdout_gt.values()}
+    if shared_people:
+        raise ValueError(
+            f"Data leakage detected: {len(shared_people)} ground-truth person IDs appear in both calibration and holdout."
+        )
+
+
+def extract_failure_examples(
+    segments: list[dict[str, Any]],
+    predicted_mapping: dict[str, str],
+    candidates: list[dict[str, Any]],
+    ground_truth_ids: dict[str, Any],
+    *,
+    max_examples: int = 5,
+) -> dict[str, list[dict[str, Any]]]:
+    """Return representative false merges, uncertain pairs, and missed true handoffs for failure analysis."""
+    false_merges: list[dict[str, Any]] = []
+    uncertain_examples: list[dict[str, Any]] = []
+    for c in candidates:
+        src, dst = str(c["source"]), str(c["target"])
+        gt_src = ground_truth_ids.get(src)
+        gt_dst = ground_truth_ids.get(dst)
+        same_person = (gt_src is not None and gt_dst is not None and str(gt_src) == str(gt_dst))
+        if c.get("outcome") == "confirmed" and not same_person and len(false_merges) < max_examples:
+            false_merges.append({
+                "source": src,
+                "target": dst,
+                "gt_source": gt_src,
+                "gt_target": gt_dst,
+                "score": c.get("score"),
+                "appearance": c.get("appearance"),
+                "gap_seconds": c.get("gap_seconds"),
+                "decision_reason": c.get("decision_reason"),
+            })
+        elif c.get("outcome") == "uncertain" and len(uncertain_examples) < max_examples:
+            uncertain_examples.append({
+                "source": src,
+                "target": dst,
+                "same_ground_truth_person": same_person,
+                "score": c.get("score"),
+                "appearance": c.get("appearance"),
+                "status": c.get("status"),
+                "reasons": c.get("reasons"),
+            })
+
+    by_gt: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for seg in segments:
+        key = str(seg["key"])
+        if key in ground_truth_ids:
+            by_gt[str(ground_truth_ids[key])].append(seg)
+
+    missed_handoffs: list[dict[str, Any]] = []
+    for gt_id, segs in sorted(by_gt.items()):
+        ordered = sorted(segs, key=lambda s: (float(s["start"]), str(s["key"])))
+        for a, b in zip(ordered, ordered[1:]):
+            if a["camera"] == b["camera"]:
+                continue
+            if predicted_mapping.get(str(a["key"])) != predicted_mapping.get(str(b["key"])):
+                if len(missed_handoffs) < max_examples:
+                    missed_handoffs.append({
+                        "gt_person_id": gt_id,
+                        "source": a["key"],
+                        "target": b["key"],
+                        "camera_from": a["camera"],
+                        "camera_to": b["camera"],
+                        "gap_seconds": round(max(0.0, float(b["start"]) - float(a["end"])), 3),
+                    })
+
+    return {
+        "false_merges": false_merges,
+        "uncertain_candidates": uncertain_examples,
+        "missed_handoffs": missed_handoffs,
     }
 
 
@@ -404,11 +596,14 @@ def run_calibration_and_holdout_evaluation(
 ) -> dict[str, Any]:
     """Freeze decision thresholds on calibration data, then score locked models once on holdout.
 
-    Compares three required baselines per Technical Plan p. 6:
+    Enforces strict zero-leakage between calibration and holdout splits and
+    compares three required baselines per Technical Plan p. 6:
       1. `no_link` baseline
       2. `appearance_only` baseline (using frozen appearance threshold)
       3. `full` uncertainty-, topology-, and coverage-aware linker (frozen on calibration)
     """
+    verify_no_split_leakage(calibration_gt, holdout_gt)
+
     base = base_config or AssociationConfig(mode="full")
     cal_result = calibrate_association_thresholds(
         calibration_segments,
@@ -456,16 +651,25 @@ def run_calibration_and_holdout_evaluation(
             assoc["candidates"],
             n_bootstrap=n_bootstrap,
         )
+        failures = extract_failure_examples(
+            holdout_segments,
+            assoc["mapping"],
+            assoc["candidates"],
+            holdout_gt,
+        )
         holdout_comparison[label] = {
             "config": cfg.to_dict(),
             "association_summary": assoc["summary"],
             "metrics": metrics,
             "confidence_intervals_95": cis,
+            "failure_analysis": failures,
         }
 
     return {
+        "leakage_verified": True,
         "calibration": {
             "segments": len(calibration_segments),
+            "unique_identities": len({str(v) for v in calibration_gt.values()}),
             "feasible_target_met": cal_result["feasible_found"],
             "max_false_merge_rate_target": max_false_merge_rate,
             "frozen_config": frozen_full.to_dict(),
@@ -474,6 +678,7 @@ def run_calibration_and_holdout_evaluation(
         },
         "holdout": {
             "segments": len(holdout_segments),
+            "unique_identities": len({str(v) for v in holdout_gt.values()}),
             "models": holdout_comparison,
         },
     }

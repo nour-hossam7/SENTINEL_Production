@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,15 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from video_processing.evaluation import (
+    compute_file_sha256,
+    evaluate_single_camera_tracking,
+    load_mot2d_annotations,
+)
+
 MODEL_PATH = ROOT / "models" / "yolo11n.pt"
 BYTE_CONFIG = ROOT / "configs" / "custom_bytetrack.yaml"
 BOT_CONFIG = ROOT / "configs" / "custom_botsort.yaml"
@@ -37,6 +47,15 @@ def _track_ids(rows) -> list[int]:
     return sorted({int(row[4]) for row in rows}) if len(rows) else []
 
 
+def _rows_to_frame_preds(rows) -> list[dict]:
+    if rows is None or len(rows) == 0:
+        return []
+    return [
+        {"id": int(r[4]), "box": [float(r[0]), float(r[1]), float(r[2]), float(r[3])]}
+        for r in rows
+    ]
+
+
 def _id_summary(per_id: dict[int, list[int]]) -> list[dict]:
     result = []
     for track_id, frames in sorted(per_id.items()):
@@ -51,7 +70,7 @@ def _id_summary(per_id: dict[int, list[int]]) -> list[dict]:
     return result
 
 
-def compare(video: Path, max_frames: int, device: str) -> Path:
+def compare(video: Path, max_frames: int, device: str, *, gt_mot_path: Path | None = None) -> Path:
     from ultralytics import YOLO
     from ultralytics.trackers.bot_sort import BOTSORT
     from ultralytics.trackers.byte_tracker import BYTETracker
@@ -78,6 +97,14 @@ def compare(video: Path, max_frames: int, device: str) -> Path:
         detector_device = "cpu"
     encoder_device = torch.device("cuda:0" if detector_device == 0 else "cpu")
 
+    loaded_gt = None
+    gt_error = None
+    if gt_mot_path is not None:
+        try:
+            loaded_gt = load_mot2d_annotations(gt_mot_path)
+        except ValueError as exc:
+            gt_error = str(exc)
+
     byte_cfg = _read_tracker_config(BYTE_CONFIG)
     bot_cfg = _read_tracker_config(BOT_CONFIG)
     if byte_cfg.get("tracker_type") != "bytetrack" or bot_cfg.get("tracker_type") != "botsort":
@@ -89,6 +116,7 @@ def compare(video: Path, max_frames: int, device: str) -> Path:
     if bot_tracker.encoder is None:
         raise RuntimeError("BoT-SORT ReID encoder did not initialize; comparison aborted.")
 
+    model_sha256 = compute_file_sha256(MODEL_PATH) if MODEL_PATH.stat().st_size > 0 else None
     model = YOLO(str(MODEL_PATH))
     rss_after_model = process.memory_info().rss if process else None
     rss_peak = rss_after_model
@@ -105,6 +133,8 @@ def compare(video: Path, max_frames: int, device: str) -> Path:
     summary_path = OUTPUT_DIR / f"tracker_comparison_summary_{stamp}.json"
     byte_history: dict[int, list[int]] = {}
     bot_history: dict[int, list[int]] = {}
+    byte_preds_by_frame: dict[int, list[dict]] = {}
+    bot_preds_by_frame: dict[int, list[dict]] = {}
     frame_count = detection_total = 0
     inference_seconds = byte_seconds = bot_seconds = decode_seconds = 0.0
     inference_cpu_seconds = byte_cpu_seconds = bot_cpu_seconds = 0.0
@@ -159,6 +189,9 @@ def compare(video: Path, max_frames: int, device: str) -> Path:
 
                 byte_ids = _track_ids(byte_rows)
                 bot_ids = _track_ids(bot_rows)
+                if loaded_gt is not None:
+                    byte_preds_by_frame[frame_number] = _rows_to_frame_preds(byte_rows)
+                    bot_preds_by_frame[frame_number] = _rows_to_frame_preds(bot_rows)
                 for track_id in byte_ids:
                     byte_history.setdefault(track_id, []).append(frame_number)
                 for track_id in bot_ids:
@@ -183,10 +216,23 @@ def compare(video: Path, max_frames: int, device: str) -> Path:
         (cpu_end.user + cpu_end.system) - (cpu_start.user + cpu_start.system)
         if process and cpu_start and cpu_end else None
     )
+    accuracy_metrics = None
+    if loaded_gt is not None:
+        scoped_gt = {
+            fid: loaded_gt["frames"].get(fid, [])
+            for fid in range(1, frame_count + 1)
+        }
+        accuracy_metrics = {
+            "gt_path": str(gt_mot_path),
+            "bytetrack": evaluate_single_camera_tracking(byte_preds_by_frame, scoped_gt),
+            "botsort": evaluate_single_camera_tracking(bot_preds_by_frame, scoped_gt),
+        }
+
     summary = {
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "video": str(video),
         "weights": str(MODEL_PATH),
+        "model_sha256": model_sha256,
         "device": str(detector_device),
         "classes": [0],
         "confidence": 0.25,
@@ -218,10 +264,15 @@ def compare(video: Path, max_frames: int, device: str) -> Path:
         "bytetrack_track_observations": _id_summary(byte_history),
         "botsort_track_observations": _id_summary(bot_history),
         "appearance_encoder": "YOLO11n generic detector embeddings; not person-ReID-trained",
-        "accuracy_metrics": None,
+        "accuracy_metrics": accuracy_metrics,
         "accuracy_metric_limitation": (
-            "No image-space identity labels are available. ID switches, IDF1, HOTA, false associations, "
-            "and missed identities cannot be calculated from world-position-only CITIC ground truth."
+            None
+            if accuracy_metrics is not None
+            else (
+                gt_error
+                or "No image-space identity labels are available. ID switches, IDF1, HOTA, MOTA, false associations, "
+                "and missed identities cannot be calculated from world-position-only CITIC ground truth."
+            )
         ),
         "resource_measurement_note": (
             "Process CPU time is measured for the combined runner and separately around detector/tracker calls. "
@@ -239,11 +290,17 @@ def compare(video: Path, max_frames: int, device: str) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--video", type=Path, default=DEFAULT_VIDEO)
+    parser.add_argument("--gt-mot", type=Path, default=None, help="Optional 2D image-space MOTChallenge GT file.")
     parser.add_argument("--max-frames", type=int, default=300, help="0 processes to EOF.")
     parser.add_argument("--device", choices=("auto", "cpu", "0"), default="auto")
     args = parser.parse_args()
     video = args.video if args.video.is_absolute() else (Path.cwd() / args.video).resolve()
-    compare(video, args.max_frames, args.device)
+    gt_mot = (
+        (args.gt_mot if args.gt_mot.is_absolute() else (Path.cwd() / args.gt_mot).resolve())
+        if args.gt_mot
+        else None
+    )
+    compare(video, args.max_frames, args.device, gt_mot_path=gt_mot)
 
 
 if __name__ == "__main__":

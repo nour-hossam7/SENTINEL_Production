@@ -217,11 +217,63 @@ class ReIDOnnx:
         return (values/norm).tolist() if norm>1e-9 else None
 
 
+def get_appearance_backend_info(backend: str, model_path: Optional[str] = None) -> dict:
+    """Return structured provenance, preprocessing, and Re-ID suitability metadata."""
+    mode = str(backend or "hsv").lower()
+    if mode == "hsv":
+        return {
+            "backend": "hsv",
+            "provenance": "OpenCV 2D Hue-Saturation torso histogram (16x8 bins, 20%-73% height, 18%-82% width)",
+            "preprocessing": "BGR->HSV crop, 16x8 H-S histogram, L2-normalized",
+            "feature_dim": 128,
+            "normalization": "l2",
+            "similarity_metric": "1 - Bhattacharyya distance",
+            "is_person_reid_trained": False,
+            "limitations": "Sensitive to illumination changes and similar clothing; baseline only.",
+        }
+    if mode == "resnet18":
+        return {
+            "backend": "resnet18",
+            "provenance": "ImageNet-1K pretrained ResNet18 penultimate layer (torchvision); NOT trained for person Re-ID",
+            "preprocessing": "RGB resize/crop + ImageNet mean/std normalization, 512-D L2-normalized",
+            "feature_dim": 512,
+            "normalization": "l2",
+            "similarity_metric": "clipped cosine similarity [0, 1]",
+            "is_person_reid_trained": False,
+            "model_path": model_path,
+            "limitations": "Generic ImageNet object classification features; do not treat as verified person Re-ID.",
+        }
+    if mode == "onnx":
+        return {
+            "backend": "onnx",
+            "provenance": "User-supplied local ONNX embedding model",
+            "preprocessing": "RGB resize to model [H,W] (default 256x128) + ImageNet mean/std, NCHW float32, L2-normalized",
+            "feature_dim": None,
+            "normalization": "l2",
+            "similarity_metric": "clipped cosine similarity [0, 1]",
+            "is_person_reid_trained": "user_supplied_unverified",
+            "model_path": model_path,
+            "limitations": "Preprocessing and identity generalization must be verified against the model's training recipe.",
+        }
+    raise ValueError(f"Unsupported appearance backend: {backend}")
+
+
 class ResNet18Features:
     """Pretrained ImageNet appearance baseline, *not* a specialized person Re-ID model.
-    Feature vectors are extracted from images and kept ephemeral.
+
+    Feature vectors are extracted from images and kept ephemeral. By default,
+    weights must already be staged locally (either via ``weights_path`` or in the
+    local Torch Hub cache) so runtime execution never silently downloads models.
     """
-    def __init__(self,device='auto'):
+    FEATURE_DIM = 512
+
+    def __init__(
+        self,
+        device='auto',
+        *,
+        weights_path: Optional[str] = None,
+        allow_download: bool = False,
+    ):
         try:
             import torch
             from torchvision.models import resnet18, ResNet18_Weights
@@ -231,7 +283,23 @@ class ResNet18Features:
         self.torch=torch;self.Image=Image
         self.device='cuda:0' if device!='cpu' and torch.cuda.is_available() else 'cpu'
         self.transform=ResNet18_Weights.DEFAULT.transforms()
-        net=resnet18(weights=ResNet18_Weights.DEFAULT)
+        if weights_path is not None:
+            local_weights = Path(weights_path)
+            if not local_weights.is_file():
+                raise FileNotFoundError(f'ResNet18 local weights not found: {local_weights}')
+            net = resnet18(weights=None)
+            state = torch.load(str(local_weights), map_location='cpu', weights_only=True)
+            net.load_state_dict(state)
+            self.weights_source = str(local_weights)
+        else:
+            cached = Path(torch.hub.get_dir()) / 'checkpoints' / Path(ResNet18_Weights.DEFAULT.url).name
+            if not cached.is_file() and not allow_download:
+                raise FileNotFoundError(
+                    f'ResNet18 weights are not present locally at {cached}. '
+                    'Runtime weight downloads are disabled; pre-stage local weights or pass weights_path.'
+                )
+            net=resnet18(weights=ResNet18_Weights.DEFAULT)
+            self.weights_source = str(cached)
         net.fc=torch.nn.Identity()
         self.model=net.eval().to(self.device)
 
@@ -244,6 +312,8 @@ class ResNet18Features:
         inp=self.transform(img).unsqueeze(0).to(self.device)
         with self.torch.inference_mode():
             feat=self.model(inp).float().cpu().numpy().reshape(-1)
+        if feat.size != self.FEATURE_DIM or not np.isfinite(feat).all():
+            return None
         norm=float(np.linalg.norm(feat))
         return (feat/norm).tolist() if norm>1e-9 else None
 
@@ -284,6 +354,8 @@ class YoloTracker:
             or any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in cfg.classes)
         ):
             raise ValueError('Detection classes must be a list of nonnegative class IDs or None.')
+        if isinstance(cfg.imgsz, bool) or not isinstance(cfg.imgsz, int) or cfg.imgsz <= 0:
+            raise ValueError('Detection image size (imgsz) must be a positive integer.')
         project_dir = Path(__file__).resolve().parent
 
         # Resolve YOLO weights relative to the project directory.
@@ -352,11 +424,24 @@ class YoloTracker:
 
         # Orchestrators process cameras serially and may share the expensive
         # detector object while keeping a separate ByteTrack per camera.
-        self.model = shared_model if shared_model is not None else YOLO(str(model_path))
+        if shared_model is not None:
+            self.model = shared_model
+        else:
+            try:
+                self.model = YOLO(str(model_path))
+            except Exception as exc:
+                raise ValueError(
+                    f"Failed to load local YOLO weights from '{model_path}': {type(exc).__name__}: {exc}"
+                ) from exc
 
         # Ultralytics BYTETracker reads its settings from this namespace.
         self.model_path = str(model_path)
         self.model_version = model_path.name
+        try:
+            from video_processing.evaluation import compute_file_sha256
+            self.model_sha256 = compute_file_sha256(model_path) if model_path.stat().st_size > 0 else None
+        except Exception:
+            self.model_sha256 = None
         self.tracker_config_path = str(tracker_path)
         self.track_buffer_updates = int(tracker_config.get("track_buffer", 90))
         self._byte_tracker_class = BYTETracker
@@ -472,6 +557,9 @@ class YoloTracker:
         if frame.size == 0:
             raise ValueError("Input frame is empty.")
 
+        if frame.ndim not in (2, 3) or frame.shape[0] <= 0 or frame.shape[1] <= 0:
+            raise ValueError(f"Input frame must be a 2D or 3D image array; got shape {frame.shape}.")
+
         # 1. Detect people without running the built-in tracker.
         self.last_failure_stage = None
         inference_start = time.perf_counter()
@@ -500,18 +588,25 @@ class YoloTracker:
             scores = result.boxes.conf.cpu().numpy()
             classes = result.boxes.cls.int().cpu().numpy()
 
+            height, width = frame.shape[:2]
             for box, score, class_id in zip(
                 coordinates, scores, classes
             ):
-                height, width = frame.shape[:2]
                 x1, y1, x2, y2 = (float(value) for value in box)
+                score_f = float(score)
+                if not (
+                    math.isfinite(x1) and math.isfinite(y1)
+                    and math.isfinite(x2) and math.isfinite(y2)
+                    and math.isfinite(score_f) and 0.0 < score_f <= 1.0
+                ):
+                    continue
                 x1, x2 = max(0.0, min(float(width), x1)), max(0.0, min(float(width), x2))
                 y1, y2 = max(0.0, min(float(height), y1)), max(0.0, min(float(height), y2))
                 if x2 <= x1 or y2 <= y1:
                     continue
                 raw_detections.append({
                     "box": [x1, y1, x2, y2],
-                    "confidence": float(score),
+                    "confidence": score_f,
                     "class_id": int(class_id)
                 })
 
@@ -563,32 +658,47 @@ class YoloTracker:
         finally:
             self.tracking_seconds_total += time.perf_counter() - tracking_start
 
-        # 5. Preserve the output contract used by run_analysis().
-        detections = []
+        # 6. Preserve the output contract used by run_analysis(), rejecting invalid
+        #    or duplicate active track IDs within the same camera frame.
         if tracks is None or len(tracks) == 0:
-            return detections
+            return []
 
+        by_active_id: dict[int, dict] = {}
+        height, width = frame.shape[:2]
         for track in tracks:
-            x1, y1, x2, y2 = track[:4]
-            height, width = frame.shape[:2]
-            x1 = max(0, min(width, int(x1)))
-            y1 = max(0, min(height, int(y1)))
-            x2 = max(0, min(width, int(x2)))
-            y2 = max(0, min(height, int(y2)))
+            raw_x1, raw_y1, raw_x2, raw_y2 = (float(v) for v in track[:4])
+            raw_id = float(track[4])
+            confidence = float(track[5])
+            if not (
+                math.isfinite(raw_x1) and math.isfinite(raw_y1)
+                and math.isfinite(raw_x2) and math.isfinite(raw_y2)
+                and math.isfinite(raw_id) and math.isfinite(confidence)
+            ):
+                continue
+            track_id = int(raw_id)
+            if track_id <= 0 or not (0.0 <= confidence <= 1.0):
+                continue
+            x1 = max(0, min(width, int(raw_x1)))
+            y1 = max(0, min(height, int(raw_y1)))
+            x2 = max(0, min(width, int(raw_x2)))
+            y2 = max(0, min(height, int(raw_y2)))
             if x2 <= x1 or y2 <= y1:
                 continue
-            track_id = int(track[4])
-            confidence = float(track[5])
-
-            detections.append({
+            candidate = {
                 "id": track_id,
-                "box": [
-                    x1, y1, x2, y2
-                ],
-                "conf": confidence
-            })
+                "box": [x1, y1, x2, y2],
+                "conf": confidence,
+            }
+            existing = by_active_id.get(track_id)
+            if existing is None or confidence > existing["conf"]:
+                by_active_id[track_id] = candidate
 
-        return detections
+        return list(by_active_id.values())
+
+    def reset(self) -> None:
+        """Reset this camera instance's ByteTrack state cleanly (e.g., on reconnect)."""
+        self.tracker = self._byte_tracker_class(args=self._tracker_args)
+        self.last_failure_stage = None
 
     def recover_after_inference_failure(self, frame: np.ndarray) -> None:
         """Advance this camera's ByteTrack state with an empty frame.
@@ -627,6 +737,7 @@ class YoloTracker:
         track_buffer = int(getattr(self, 'track_buffer_updates', 90))
         return {
             'model_version': getattr(self, 'model_version', Path(self.cfg.model).name),
+            'model_sha256': getattr(self, 'model_sha256', None),
             'tracker_config': getattr(self, 'tracker_config_path', getattr(self.cfg, 'tracker_config', 'configs/custom_bytetrack.yaml')),
             'track_buffer_updates': track_buffer,
             'effective_track_buffer_sec_at_25fps': round(track_buffer * stride / FPS_GT, 2),
@@ -646,6 +757,23 @@ class YoloTracker:
             'kept_detections': self.total_kept_detections,
             'removed_detections': self.total_removed_detections,
         }
+
+
+def _normalized_foot(obs: dict) -> Optional[list[float]]:
+    box = obs.get('box')
+    if not box or len(box) != 4:
+        return None
+    x1, y1, x2, y2 = (float(v) for v in box)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    frame_size = obs.get('frame_size')
+    if frame_size and len(frame_size) == 2:
+        w, h = float(frame_size[0]), float(frame_size[1])
+        if w > 0 and h > 0:
+            return [round((x1 + x2) / (2.0 * w), 4), round(y2 / h, 4)]
+    if 0.0 <= x1 and x2 <= 1.0 and 0.0 <= y1 and y2 <= 1.0:
+        return [round((x1 + x2) / 2.0, 4), round(y2, 4)]
+    return None
 
 
 def summarize_tracklets(observations: list[dict], min_samples=3, max_idle_seconds=3.) -> list[dict]:
@@ -682,11 +810,16 @@ def summarize_tracklets(observations: list[dict], min_samples=3, max_idle_second
                 vals=np.mean(np.asarray(arr,dtype=np.float32),axis=0)
                 norm=np.linalg.norm(vals)
                 return (vals/norm).tolist() if norm>0 else None
+            unc_values=[float(o['clock_uncertainty_ms']) for o in items if o.get('clock_uncertainty_ms') is not None]
             summaries.append({'key':key,'camera':items[0]['camera'],'local_id':items[0]['local_id'],
+                'tracker_epoch':items[0].get('tracker_epoch', 1),
                 'start':items[0]['time'],'end':items[-1]['time'],'samples':len(items),
                 'mean_conf':round(float(np.mean([o['conf'] for o in items])),3),
                 'feature':avg(features),'start_feature':avg(feats_early),'end_feature':avg(feats_late),
                 'start_world':items[0].get('world'),'end_world':items[-1].get('world'),
+                'start_box':items[0].get('box'),'end_box':items[-1].get('box'),
+                'start_foot':_normalized_foot(items[0]),'end_foot':_normalized_foot(items[-1]),
+                'clock_uncertainty_ms':max(unc_values) if unc_values else None,
                 'start_frame':items[0]['frame'],'end_frame':items[-1]['frame'],
                 'thumbnail':items[0].get('thumbnail','')})
     return sorted(summaries,key=lambda r:(r['start'],r['camera'],r['local_id'],r['key']))
@@ -703,6 +836,7 @@ def link_tracks(
     *,
     coverage_gaps: Optional[list[dict]] = None,
     camera_clock_uncertainty_ms: Optional[dict[str, float]] = None,
+    recording_locators: Optional[dict[str, str]] = None,
 ) -> tuple[dict, list[dict]]:
     """Conservative time/appearance/topology matching, no identity authentication.
 
@@ -739,6 +873,7 @@ def link_tracks(
         assoc_cfg,
         coverage_gaps=coverage_gaps,
         camera_clock_uncertainty_ms=camera_clock_uncertainty_ms,
+        recording_locators=recording_locators,
     )
     # Preserve v1 behavior: physically impossible speed pairs are excluded from candidate rows.
     candidates = [c for c in result["candidates"] if c.get("status") != "rejected_world_speed"]
@@ -813,7 +948,9 @@ def run_analysis(dataset_root: str | Path, capture: str, cameras: list[str], cfg
                 frame_index=current+1 # frame numbers 1-based like GT
                 current+=1
                 if (current-begin_frame-1)%cfg.stride!=0:continue
-                ts=round((frame_index-1)/info['fps']+float((cfg.camera_offsets or {}).get(cam_name,0.0)),3)
+                offset_s = float((cfg.camera_offsets or {}).get(cam_name,0.0))
+                ts=round((frame_index-1)/info['fps']+offset_s,3)
+                ts_source = 'configured_offset' if offset_s != 0.0 else 'source_pts'
                 dets=tracker(frame)
                 processed+=1
                 active=[];now_inside=set()
@@ -831,9 +968,23 @@ def run_analysis(dataset_root: str | Path, capture: str, cameras: list[str], cfg
                         ylo=y1+int(.20*(y2-y1));yhi=y1+int(.73*(y2-y1))
                         torso=frame[ylo:yhi,x1:x2]
                         if torso.size:cv2.imwrite(thumb,torso,[int(cv2.IMWRITE_JPEG_QUALITY),80])
-                    obs={'camera':cam_name,'local_id':lid,'key':key,'frame':frame_index,
-                         'time':ts,'box':[x1,y1,x2,y2],'conf':round(float(det.get('conf',1.)),3),
-                         'feature':appearance,'world':point,'thumbnail':str(Path('thumbnails')/f'{cam_name}_L{lid}.jpg')}
+                    conf_val = round(float(det.get('conf',1.)),3)
+                    obs={
+                        'camera':cam_name,'camera_id':cam_name,
+                        'local_id':lid,'local_track_id':lid,
+                        'tracker_epoch':1,
+                        'key':key,'track_segment_id':key,
+                        'frame':frame_index,'frame_id':frame_index,
+                        'time':ts,'frame_timestamp':ts,
+                        'timestamp_source':ts_source,
+                        'timestamp_uncertainty_ms':None,
+                        'box':[x1,y1,x2,y2],'bbox':[x1,y1,x2,y2],
+                        'frame_size':[info['width'], info['height']],
+                        'conf':conf_val,'confidence':conf_val,
+                        'feature':appearance,'world':point,
+                        'camera_health_state':'online','coverage_gap_active':False,
+                        'thumbnail':str(Path('thumbnails')/f'{cam_name}_L{lid}.jpg'),
+                    }
                     observations.append(obs)
                     # Zones are normalized image rectangles for an authorized controlled test.
                     foot_x=(x1+x2)/(2*info['width']);foot_y=y2/info['height']
@@ -890,7 +1041,10 @@ def run_analysis(dataset_root: str | Path, capture: str, cameras: list[str], cfg
                              'annotated_video':str(Path('videos')/f'{cam_name}.mp4') if writer else None})
         if progress:progress((cam_index+1)/len(cameras),f'{cam_name} complete')
     tracks=summarize_tracklets(observations,cfg.min_track_samples,cfg.max_track_idle_sec)
-    mapping,candidates=link_tracks(tracks,cfg)
+    for o in observations:
+        o['track_segment_id'] = o['key']
+    rec_locators = {cam: f"videos/{cam}.mp4" for cam in cameras}
+    mapping,candidates=link_tracks(tracks,cfg,recording_locators=rec_locators)
     for t in tracks:
         t['global_id']=mapping.get(t['key'],'unmatched')
     # Re-associate local alerts with the correct segment after splitting tracker IDs.
@@ -942,8 +1096,12 @@ def run_analysis(dataset_root: str | Path, capture: str, cameras: list[str], cfg
         zone_rules=p2_zone_rules,
         occupancy_rules=p2_occ_rules,
         camera_resolutions=cam_resolutions,
-        recording_locators={cam: f"videos/{cam}.mp4" for cam in cameras},
-    ).evaluate(observations)
+        recording_locators=rec_locators,
+    ).evaluate(
+        observations,
+        now_unix=time.time(),
+        association_result={"mapping": mapping, "candidates": candidates},
+    )
     summary={'schema_version':2,'product_version':'1.0','capture':capture,'dataset_root':catalog['root'],
         'cameras':cameras,'settings':asdict(cfg),'camera_stats':camera_stats,
         'statistics':{'observations':len(saved_obs),'tracklets':len(tracks),

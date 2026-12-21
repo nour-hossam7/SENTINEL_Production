@@ -15,11 +15,13 @@
 | `failed_open_attempts`, `connection_attempts` | Failed source opens and all open attempts, respectively. Open failures are never counted as failed reads. |
 | `errors` | Legacy aggregate of tracker/inference errors, failed reads, and failed opens. The component counters above remain separate. |
 | `reconnection_attempts`, `successful_reconnections` | Open attempts after an epoch existed, and reconnects that produced at least one valid frame. |
-| `capture_fps`, `processing_fps` | Rolling estimates; `null` until a valid interval exists. |
+| `capture_fps`, `expected_fps`, `processing_fps` | Rolling actual capture FPS, source-reported expected FPS (`CAP_PROP_FPS`), and rolling processing FPS; `null` until valid data exists. |
 | `queue_size`, `queue_capacity`, `queue_utilization` | Current bounded queue occupancy. |
+| `queue_delay_seconds` | Monotonic time a frame waited in the camera's capture queue before processing started. |
 | `processing_latency_seconds` | Monotonic time from frame arrival in the bridge queue through detector, feature processing, and optional preview completion. |
 | `frame_age_seconds` | Monotonic time elapsed since the latest captured frame arrived. |
-| `uptime_seconds` | Accumulated time between successful capture connection and disconnection. |
+| `uptime_seconds`, `downtime_seconds` | Accumulated online duration and accumulated outage/offline duration (including any active outage). |
+| `is_file_source`, `is_device_source` | Distinguishes finite local video files, local webcam devices (`device_index`), and network streams. |
 | `detector` | Inference calls/success/failures and elapsed time/FPS, tracking update calls/failures, and raw/kept/removed counts when exposed by the tracker. |
 | `last_error` | Safe error type or generic failure text; stream URLs and credentials are excluded. |
 | `capture_backend_name`, `capture_backend_introspection_available` | Sanitized name returned by OpenCV for the opened capture, and whether that introspection succeeded. The name can be `null`. |

@@ -28,6 +28,8 @@ class FrameProcessingResult:
     processing_latency_seconds: Optional[float] = None
     processing_finished_monotonic: Optional[float] = None
     detector_metrics: Optional[dict] = None
+    queue_delay_seconds: Optional[float] = None
+    timestamp_source: str = "host_wall_clock"
 
 
 class FrameBudget:
@@ -102,6 +104,7 @@ class CameraProcessingWorker:
             "errors": 0,
             "last_error": None,
             "last_processing_latency_seconds": None,
+            "last_queue_delay_seconds": None,
             "result_queue_blocked": False,
             "shutdown_waited_for_result_drain": False,
         }
@@ -174,6 +177,8 @@ class CameraProcessingWorker:
                     self._stop.wait(self.poll_interval)
                     continue
 
+                dequeued_mono = time.monotonic()
+                queue_delay = round(max(0.0, dequeued_mono - packet.arrival_monotonic), 4)
                 selected = (packet.frame_index - 1) % self.stride == 0
                 if selected and not self.frame_budget.try_reserve():
                     # Preserve coordinator frame-index/gap accounting for the
@@ -187,6 +192,8 @@ class CameraProcessingWorker:
                         stream_epoch=packet.stream_epoch,
                         media_timestamp=packet.media_timestamp,
                         selected_for_processing=False,
+                        queue_delay_seconds=queue_delay,
+                        timestamp_source=getattr(packet, "timestamp_source", "host_wall_clock"),
                     ))
                     status = "limit_reached"
                     break
@@ -219,12 +226,15 @@ class CameraProcessingWorker:
                     processing_latency_seconds=latency,
                     processing_finished_monotonic=finished,
                     detector_metrics=payload.get("detector_metrics"),
+                    queue_delay_seconds=queue_delay,
+                    timestamp_source=getattr(packet, "timestamp_source", "host_wall_clock"),
                 )
                 with self._lock:
                     if selected:
                         self._health["frames_completed"] += 1
                         self._health["errors"] += errors
                         self._health["last_processing_latency_seconds"] = latency
+                        self._health["last_queue_delay_seconds"] = queue_delay
                     if error:
                         self._health["last_error"] = error
                     elif payload.get("clear_error"):

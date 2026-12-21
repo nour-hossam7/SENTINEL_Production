@@ -258,7 +258,11 @@ def run_event_rule_benchmark() -> dict[str, Any]:
         {"event_type": "zone_dwell", "camera_id": "CAM_A", "zone_id": "Zone_Entry", "start_sec": 60.0, "end_sec": 63.0},
     ]
     metrics = evaluate_event_detection(
-        result["events"], gt_events, match_window_sec=2.0, total_camera_hours=1.0
+        result["events"],
+        gt_events,
+        match_window_sec=2.0,
+        total_camera_hours=1.0,
+        coverage_gaps=coverage_gaps,
     )
     return {
         "event_metrics": metrics,
@@ -322,6 +326,73 @@ def run_real_citic_replay_operational_check() -> dict[str, Any]:
     }
 
 
+def render_markdown_report(report: dict[str, Any]) -> str:
+    """Render a human-readable Markdown summary of calibration, holdout, event, and failure results."""
+    bench = report["staged_pilot_benchmark"]
+    res = bench["results"]
+    cal = res["calibration"]
+    hold_models = res["holdout"]["models"]
+    ev = report["event_rule_benchmark"]
+    ev_m = ev["event_metrics"]
+    lines = [
+        "# Person 2 Evaluation Summary",
+        "",
+        f"- **Generated (UTC):** {report['created_utc']}",
+        f"- **Dataset Version:** `{bench['dataset_version']}` (seed={bench['seed']}, journeys={bench['num_journeys']})",
+        f"- **Split Partition (60/20/20, zero leakage verified={res['leakage_verified']}):** "
+        f"dev={bench['split_counts']['development']} segs, "
+        f"calibration={bench['split_counts']['calibration']} segs, "
+        f"holdout={bench['split_counts']['holdout']} segs",
+        f"- **Frozen Thresholds (calibrated for FMR <= {cal['max_false_merge_rate_target']}):** "
+        f"`confirm_score_min={cal['frozen_config']['confirm_score_min']}`, "
+        f"`confirm_appearance_min={cal['frozen_config']['confirm_appearance_min']}`, "
+        f"`uncertain_score_min={cal['frozen_config']['uncertain_score_min']}`",
+        "",
+        "## Calibration Split (Locked Thresholds)",
+        "",
+        f"- IDF1: `{cal['calibration_metrics']['idf1']}` | Continuity: `{cal['calibration_metrics']['complete_journey_continuity_rate']}` | "
+        f"FMR: `{cal['calibration_metrics']['false_merge_rate']}` | "
+        f"Assoc Precision/Recall: `{cal['calibration_metrics']['association_precision']}` / `{cal['calibration_metrics']['association_recall']}`",
+        "",
+        "## Holdout Split Comparison",
+        "",
+        "| Model | IDF1 (95% CI) | Continuity (95% CI) | Assoc Prec | Assoc Rec | FMR (95% CI) | Missed Segs | Unlinked | Uncertain |",
+        "|---|---|---|---:|---:|---|---:|---:|---:|",
+    ]
+    for name, data in hold_models.items():
+        m = data["metrics"]
+        ci = data.get("confidence_intervals_95") or {}
+        lines.append(
+            f"| `{name}` | `{m['idf1']}` `{ci.get('idf1_95ci', [])}` | "
+            f"`{m['complete_journey_continuity_rate']}` `{ci.get('complete_journey_continuity_95ci', [])}` | "
+            f"`{m['association_precision']}` | `{m['association_recall']}` | "
+            f"`{m['false_merge_rate']}` `{ci.get('false_merge_rate_95ci', [])}` | "
+            f"{m['missed_segments']} | {m['unlinked_segments']} | {m['uncertain_candidates']} |"
+        )
+
+    full_fail = hold_models["full_linker_locked"].get("failure_analysis") or {}
+    lines.extend([
+        "",
+        "## Holdout Failure Analysis (`full_linker_locked`)",
+        "",
+        f"- False merges recorded: `{len(full_fail.get('false_merges', []))}`",
+        f"- Uncertain candidates recorded (held for human review, never merged): `{len(full_fail.get('uncertain_candidates', []))}`",
+        f"- Missed true handoffs recorded: `{len(full_fail.get('missed_handoffs', []))}`",
+        "",
+        "## Event Detection Benchmark",
+        "",
+        f"- Precision / Recall / F1: `{ev_m['precision']}` / `{ev_m['recall']}` / `{ev_m['f1']}` (TP={ev_m['tp']}, FP={ev_m['fp']}, FN={ev_m['fn']})",
+        f"- Duplicate Event Rate: `{ev_m['duplicate_event_rate']}` (`{ev_m['duplicate_events']}` duplicates)",
+        f"- Boundary Accuracy: mean_start_err=`{ev_m['boundary_accuracy']['mean_start_error_sec']}s`, "
+        f"mean_end_err=`{ev_m['boundary_accuracy']['mean_end_error_sec']}s`, "
+        f"mean_temporal_iou=`{ev_m['boundary_accuracy']['mean_temporal_iou']}`",
+        f"- Coverage-Gap Violations: `{ev_m['gap_violation_count']}`",
+        f"- Coverage-Gap Interrupted Dwell: `{ev['coverage_gap_interrupted_dwell']}` | Idempotent Replay: `{ev['idempotent_replay_verified']}`",
+        "",
+    ])
+    return "\n".join(lines)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--journeys", type=int, default=150)
@@ -356,11 +427,15 @@ def main() -> int:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_path = OUTPUT_DIR / f"person2_evaluation_{stamp}.json"
+    md_path = OUTPUT_DIR / f"person2_evaluation_{stamp}.md"
     report = {
         "created_utc": datetime.now(timezone.utc).isoformat(),
+        "schema_version": 2,
         "staged_pilot_benchmark": {
+            "dataset_version": f"staged_3cam_v2_j{args.journeys}_s{args.seed}",
             "num_journeys": args.journeys,
             "seed": args.seed,
+            "split_ratios": {"development": 0.60, "calibration": 0.20, "holdout": 0.20},
             "split_counts": {
                 name: len(data["segments"]) for name, data in benchmark["splits"].items()
             },
@@ -370,12 +445,15 @@ def main() -> int:
         "real_citic_operational_replay": citic_replay,
     }
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    md_path.write_text(render_markdown_report(report), encoding="utf-8")
     print(json.dumps({
         "calibration_frozen_config": eval_results["calibration"]["frozen_config"],
         "holdout_models": {
             name: {
                 "idf1": data["metrics"]["idf1"],
                 "continuity": data["metrics"]["complete_journey_continuity_rate"],
+                "association_precision": data["metrics"]["association_precision"],
+                "association_recall": data["metrics"]["association_recall"],
                 "false_merge_rate": data["metrics"]["false_merge_rate"],
                 "missed_segments": data["metrics"]["missed_segments"],
                 "uncertain_candidates": data["metrics"]["uncertain_candidates"],
@@ -388,6 +466,7 @@ def main() -> int:
         "coverage_gap_interrupted_dwell": event_results["coverage_gap_interrupted_dwell"],
         "citic_replay": citic_replay,
         "report_path": str(out_path),
+        "markdown_report_path": str(md_path),
     }, indent=2))
     return 0
 

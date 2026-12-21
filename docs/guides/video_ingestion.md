@@ -1,6 +1,9 @@
 # Video ingestion configuration
 
-Existing version 1 source configuration remains supported. Camera streams should use an environment variable reference (`env_var`) so credentials stay outside JSON. Local `path` values may be absolute or relative to the configuration file.
+Existing version 1 source configuration remains supported. Each entry in `sources` configures exactly one of:
+- `env_var`: environment variable name containing an authorized `rtsp://`, `rtsps://`, `http://`, or `https://` URL (so credentials stay outside JSON),
+- `path`: local video file path (absolute or relative to the configuration file), or
+- `device_index`: nonnegative integer index for an authorized local webcam device (e.g., `0`).
 
 Optional top-level `ingestion` values:
 
@@ -35,7 +38,7 @@ Timeout health metadata distinguishes whether timeout parameters were requested,
 
 OpenCV timeout properties are backend-dependent. A Python thread cannot safely cancel an arbitrary native `VideoCapture.open()` or `read()` call that remains blocked, and concurrent `release()` is only a best-effort unblock attempt. Hard recovery deadlines would require a future supervised child-process capture option; that is not implemented in this architecture.
 
-For local files, `FramePacket.media_timestamp` is the reported source position from OpenCV `CAP_PROP_POS_MSEC`, converted to seconds. It is `null` if non-finite or negative, or after the first frame if zero or earlier than the last accepted timestamp. No maximum forward jump is enforced. `capture_timestamp` remains the wall-clock receive time used for bridge events; `arrival_monotonic` is only for durations and latency.
+For local files, `FramePacket.media_timestamp` is the reported source position from OpenCV `CAP_PROP_POS_MSEC`, converted to seconds. It is `null` if non-finite or negative, or after the first frame if zero or earlier than the last accepted timestamp. Forward source-timestamp jumps exceeding `max_timestamp_jump_sec` (default `5.0s`, `null` to disable), backward source jumps, and backward wall-clock steps (> `0.5s`) record a `timestamp_discontinuity` gap and increment `stream_epoch`. `capture_timestamp` remains the wall-clock receive time used for bridge events; `arrival_monotonic` is only for durations, queue delay, and latency.
 
 Run deterministic ingestion tests with:
 

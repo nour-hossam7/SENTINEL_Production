@@ -191,16 +191,24 @@ The evaluation tools write timestamped results under `outputs/person1/detection/
 
 ## 20. Validation Results
 
-The latest verification pass ran **121 automated tests** (covering Person 1 real local YOLO11n + ByteTrack + multi-camera bridge + Streamlit `app.py` render + worker restart/health hardening, and Person 2 cross-camera association, clock uncertainty, versioned rule engine, coverage-gap handling, and calibration/holdout evaluation); see [Person 1 validation](docs/PERSON_1_VALIDATION_REPORT.md) and [Person 2 evaluation report](docs/PERSON_2_EVALUATION_REPORT.md). Historical validation records are in [Validation](docs/operations/validation.md) and [Validation V1](docs/operations/validation_v1.md). Video FPS and tracking IDs are not accuracy measurements.
+The latest clean-environment verification pass (Python 3.12 CPU `.venv`) ran **139 passed, 3 skipped, 0 failed** automated tests covering:
 
-## 21. Known Limitations
+- **Implemented and software-tested:** Person 1 YOLO11n/ByteTrack hardening, 2D detection & single-camera MOT evaluators, webcam/RTSP/file ingestion, bounded queues, worker restart/health/clock contracts, Streamlit `app.py` render; Person 2 cross-camera association, monotonic appearance similarity, entry/exit zones, overlapping-camera occupancy, versioned rule engine, coverage-gap handling, split-leakage guard, calibration/holdout evaluation, and full Person 1 → Person 2 integration.
+- **Skipped (require locally staged gitignored assets):** 3 real-media tests requiring locally staged `models/yolo11n.pt` and CITIC `.mp4` files.
 
-- Person identity, cross-camera association accuracy, mAP, IDF1, HOTA, precision/recall, and security-event accuracy are not established.
-- CITIC ground truth contains floor/world coordinates, not camera bounding boxes and identity labels for these metrics.
-- Duplicate filtering may suppress distinct people with heavily overlapping boxes; no false-suppression rate is claimed.
-- Repeated detector failures can age tracks out. A failed frame cannot be reconstructed by the empty-update recovery policy.
-- Real camera/RTSP/NVR behavior, other hardware, a clean installation, and long-running deployment have not been validated.
-- There is no production authentication/RBAC, SIEM/VMS integration, or privacy/security certification.
+See [Person 1 validation](docs/PERSON_1_VALIDATION_REPORT.md), [Person 2 evaluation report](docs/PERSON_2_EVALUATION_REPORT.md), and [Person 1 & Person 2 Final Git Audit](docs/PERSON_1_PERSON_2_FINAL_GIT_AUDIT.md). Historical validation records are in [Validation](docs/operations/validation.md) and [Validation V1](docs/operations/validation_v1.md). Video FPS and tracking IDs are not accuracy measurements.
+
+## 21. Known Limitations & Deferred Real-World Validation
+
+- **Deferred real-world validation (software implemented; awaiting external data/hardware):**
+  - Real YOLO inference accuracy and operational runs require locally staged `models/yolo11n.pt` and approved footage.
+  - Real-video 2D detection (`mAP`, precision/recall/F1) and single-camera MOT (`IDF1`, `HOTA`, `MOTA`) require image-space 2D annotations (bundled CITIC GT contains floor/world coordinates only).
+  - Real-site cross-camera identity accuracy and production person-ReID validation require consented pilot footage with cross-camera identity labels and vetted local Re-ID weights (synthetic staged benchmarks do not prove real-world site accuracy).
+  - Physical webcam, RTSP/NVR stream resilience, CUDA GPU multi-camera capacity benchmarking, and long-running deployment validation require target site hardware and infrastructure.
+- **Operational & product boundaries:**
+  - Duplicate filtering may suppress distinct people with heavily overlapping boxes; no false-suppression rate is claimed.
+  - Repeated detector failures can age tracks out. A failed frame cannot be reconstructed by the empty-update recovery policy.
+  - There is no production authentication/RBAC, SIEM/VMS integration, or privacy/security certification (Person 3 / Person 4 scope).
 
 ## 22. Development Guidelines
 

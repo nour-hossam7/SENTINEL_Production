@@ -102,6 +102,8 @@ class FramePacket:
     arrival_monotonic: float
     stream_epoch: int
     media_timestamp: Optional[float] = None
+    timestamp_source: str = "host_wall_clock"
+    clock_uncertainty_ms: Optional[float] = None
 
 
 class CameraCaptureWorker:
@@ -110,7 +112,7 @@ class CameraCaptureWorker:
     def __init__(
         self,
         camera_id: str,
-        source: str,
+        source: str | int,
         *,
         queue_capacity: int = 4,
         overflow_policy: str = "drop_oldest",
@@ -167,9 +169,14 @@ class CameraCaptureWorker:
             raise ValueError("health_ttl_seconds must be positive")
         if isinstance(initial_epoch, bool) or not isinstance(initial_epoch, int) or initial_epoch < 0:
             raise ValueError("initial_epoch must be a nonnegative integer")
+        if isinstance(source, bool):
+            raise ValueError("source must be a path/URL string or nonnegative webcam device index")
+        if isinstance(source, int) and source < 0:
+            raise ValueError("webcam device index must be nonnegative")
 
         self.camera_id = camera_id
-        self.source = str(source)
+        self._is_device_source = isinstance(source, int)
+        self.source: str | int = source if self._is_device_source else str(source)
         self.queue: queue.Queue[FramePacket] = queue.Queue(maxsize=queue_capacity)
         self.queue_capacity = queue_capacity
         self.overflow_policy = overflow_policy
@@ -192,8 +199,10 @@ class CameraCaptureWorker:
         self._last_frame_at: Optional[float] = None
         self._last_frame_wall: Optional[float] = None
         self._last_media_timestamp: Optional[float] = None
+        self._expected_fps: Optional[float] = None
         self._online_since: Optional[float] = None
         self._online_total = 0.0
+        self._downtime_total = 0.0
         self._gap_started_wall: Optional[float] = None
         self._gap_started_mono: Optional[float] = None
         self._gaps: list[dict] = []
@@ -212,7 +221,7 @@ class CameraCaptureWorker:
         self._timestamp_discontinuities = 0
         self._last_timestamp_discontinuity: Optional[dict] = None
         self._capture_times: list[float] = []
-        self._file_source = os.path.isfile(self.source)
+        self._file_source = (not self._is_device_source) and os.path.isfile(str(self.source))
         self._finished = False
         self._started_at: Optional[float] = None
         self._read_timeout_supported = False
@@ -324,12 +333,14 @@ class CameraCaptureWorker:
         with self._lock:
             if self._gap_started_mono is not None:
                 ended_mono = time.monotonic()
+                gap_duration = max(0.0, ended_mono - self._gap_started_mono)
+                self._downtime_total += gap_duration
                 self._append_gap_locked({
                     "camera_id": self.camera_id,
                     "type": "capture_outage",
                     "start_timestamp": self._gap_started_wall,
                     "end_timestamp": time.time(),
-                    "duration_seconds": round(ended_mono - self._gap_started_mono, 3),
+                    "duration_seconds": round(gap_duration, 3),
                     "stream_epoch": self._epoch,
                 })
                 self._gap_started_mono = None
@@ -475,6 +486,8 @@ class CameraCaptureWorker:
                         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
                     except Exception:
                         fps = 0.0
+                    with self._lock:
+                        self._expected_fps = round(fps, 3) if math.isfinite(fps) and fps > 0 else None
                     frame_interval = 1.0 / fps if fps > 0 else 0.0
                 read_started = time.monotonic()
                 try:
@@ -582,6 +595,11 @@ class CameraCaptureWorker:
                             segment_epoch=True,
                         )
 
+                ts_source = (
+                    "source_pts"
+                    if (media_timestamp is not None and self.clock_alignment_method == "source_pts")
+                    else self.clock_alignment_method
+                )
                 packet = FramePacket(
                     camera_id=self.camera_id,
                     frame=frame,
@@ -590,6 +608,8 @@ class CameraCaptureWorker:
                     arrival_monotonic=now_mono,
                     stream_epoch=self._epoch,
                     media_timestamp=media_timestamp,
+                    timestamp_source=ts_source,
+                    clock_uncertainty_ms=self.clock_uncertainty_ms,
                 )
                 with self._lock:
                     self._captured += 1
@@ -665,6 +685,9 @@ class CameraCaptureWorker:
             online_total = self._online_total
             if self._online_since is not None:
                 online_total += now_mono - self._online_since
+            downtime_total = self._downtime_total
+            if self._gap_started_mono is not None:
+                downtime_total += max(0.0, now_mono - self._gap_started_mono)
             times = self._capture_times
             capture_fps = None
             if len(times) >= 2 and times[-1] > times[0]:
@@ -676,6 +699,7 @@ class CameraCaptureWorker:
                 if self._gap_started_mono is None:
                     self._gap_started_mono = last_frame + self.offline_timeout
                     self._gap_started_wall = (self._last_frame_wall or now_wall) + self.offline_timeout
+                    downtime_total += max(0.0, now_mono - self._gap_started_mono)
                 self._last_error = self._last_error or "no frame arrived before offline timeout"
             gaps = list(self._gaps)
             if self._gap_started_mono is not None:
@@ -724,13 +748,16 @@ class CameraCaptureWorker:
                 "max_retry_attempts": self.max_retry_attempts,
                 "consecutive_retry_failures": self._consecutive_retry_failures,
                 "capture_fps": capture_fps,
+                "expected_fps": self._expected_fps,
                 "processing_fps": None,
                 "queue_size": self.queue.qsize(),
                 "queue_capacity": self.queue_capacity,
                 "queue_utilization": round(min(1.0, max(0.0, self.queue.qsize() / self.queue_capacity)), 3),
+                "queue_delay_seconds": None,
                 "processing_latency_seconds": None,
                 "frame_age_seconds": round(max(0.0, now_mono - last_frame), 3) if last_frame is not None else None,
                 "uptime_seconds": round(max(0.0, online_total), 3),
+                "downtime_seconds": round(max(0.0, downtime_total), 3),
                 "thread_alive": self.is_alive(),
                 "last_error": self._last_error,
                 "read_timeout_supported": self._read_timeout_supported,
@@ -751,13 +778,14 @@ class CameraCaptureWorker:
                 "coverage_gaps": gaps,
                 "gap_intervals": gaps,
                 "is_file_source": self._file_source,
+                "is_device_source": self._is_device_source,
             }
 
 
 class CameraManager:
     """Own one isolated capture worker and queue per configured camera."""
 
-    def __init__(self, sources: dict[str, str], **worker_options):
+    def __init__(self, sources: dict[str, str | int], **worker_options):
         self._sources = dict(sources)
         self._worker_options = dict(worker_options)
         self._restart_counts = {name: 0 for name in sources}
