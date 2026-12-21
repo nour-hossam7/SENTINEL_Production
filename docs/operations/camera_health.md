@@ -34,7 +34,14 @@
 | `processing_worker_stopped` | Whether the per-camera processing thread has exited at the time of the snapshot. A false value may indicate a stalled call; threads cannot be forcibly cancelled safely. |
 | `processing_worker_errors`, `processing_worker_last_error` | Safe worker error count and most recent processing-worker error description. Error text contains exception types only. |
 | `processing_result_queue_size`, `processing_result_queue_capacity` | Current occupancy and fixed capacity of that camera's completed-result queue. Capacity matches capture queue capacity. |
-| `coverage_gaps` | Completed outage intervals and the current active outage, when any. |
+| `processing_worker_restarts`, `capture_worker_restarts` | Count of automatic camera-local worker restarts performed by the bridge supervisor (bounded by `ingestion.max_worker_restarts`). |
+| `state`, `updated_at`, `last_frame_at`, `tracker_epoch`, `gap_intervals` | Technical Plan `CameraHealth` contract fields (ISO-8601 UTC timestamps and normalized aliases alongside v1 fields). |
+| `last_source_timestamp`, `last_processed_source_timestamp`, `source_timestamp_available` | Source media timestamp (`CAP_PROP_POS_MSEC / 1000.0`) captured and propagated per camera when available. |
+| `timestamp_discontinuities`, `last_timestamp_discontinuity` | Count and details of detected backward/zero/large-forward source timestamp jumps or wall-clock steps; material jumps segment the stream epoch. |
+| `clock_alignment_method`, `clock_offset_ms`, `clock_uncertainty_ms`, `clock_sync_verified` | Explicit clock alignment method, configured offset, estimated uncertainty (ms or `null`), and verification flag. |
+| `health_ttl_seconds` | Time-to-live (seconds) used by `assess_health_freshness()` and `app.py` to detect stale `bridge_status.json` snapshots. |
+| `max_retry_attempts`, `consecutive_retry_failures` | Optional retry attempt cap (`null` = unlimited) and current consecutive failure count. |
+| `coverage_gaps` | Completed outage, frame-index, timestamp-discontinuity, and worker-restart intervals plus any active outage. |
 
 Capture and inference FPS are operational indicators. They say nothing about object detection quality, track identity correctness, or cross-camera matching accuracy.
 

@@ -3,12 +3,13 @@
 ## Run from the repository root
 
 ```powershell
-\.venv\Scripts\python.exe -m pytest -v
-\.venv\Scripts\python.exe -m py_compile app.py citic_core.py live_bridge.py video_processing\capture.py
-\.venv\Scripts\python.exe tools\run_tracker_integration.py
+.\.venv\Scripts\python.exe -m pytest -v
+.\.venv\Scripts\python.exe -m py_compile app.py citic_core.py live_bridge.py video_processing\capture.py video_processing\processing.py
+.\.venv\Scripts\python.exe tools\run_tracker_integration.py
+.\.venv\Scripts\python.exe tools\person1_condition_evaluation.py --start-frame 171 --frames 120 --device auto
 ```
 
-`pytest.ini` scopes default discovery to `tests/`, keeping developer diagnostics under `tools/` out of the automated suite. The focused tracker tests mock the YOLO constructor and CUDA availability, while direct integration tests use the installed real `ultralytics.trackers.byte_tracker.BYTETracker`. Capture tests use deterministic fake sources and synthetic frames. The bundled-media test checks available CITIC videos. `tools/run_tracker_integration.py` uses the local HallWide MP4 and model weights.
+`pytest.ini` scopes default discovery to `tests/`, keeping developer diagnostics under `tools/` out of the automated suite. Unit tests in `test_yolo_tracker.py` mock YOLO construction while exercising the real installed `BYTETracker`, whereas `test_real_yolo_bytetrack_integration.py` executes real local `models/yolo11n.pt` + ByteTrack inference on CITIC capture1 footage (skipping gracefully if local media/weights are absent). `test_person1_hardening.py` covers clock uncertainty, timestamp discontinuities, stale health TTL checks, bounded retries, and automatic worker restart supervision. Capture tests use deterministic fake sources and synthetic frames. `tools/run_tracker_integration.py` and `tools/person1_condition_evaluation.py` run extended diagnostics on local CITIC footage.
 
 ## What test results mean
 

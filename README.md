@@ -107,7 +107,7 @@ The example configuration refers to stream URLs through environment-variable nam
 
 ## 12. Installation
 
-On Windows, install Python 3.11 x64 with the Python launcher, then run `START_WINDOWS.bat`. It creates `.venv`, installs `requirements.txt` if required, and starts Streamlit. The first dependency installation needs package access. The launcher does not download YOLO model weights.
+On Windows, install Python 3.12 (or 3.11) x64 with the Python launcher, then run `START_WINDOWS.bat`. It creates `.venv`, installs `requirements.txt` if required, and starts Streamlit. The first dependency installation needs package access. The launcher does not download YOLO model weights.
 
 For a manual environment, install the CPU or CUDA PyTorch build appropriate to the machine, then:
 
@@ -130,11 +130,13 @@ If PowerShell blocks activation, invoke `.\.venv\Scripts\python.exe` directly. `
 
 ## 14. Dependencies
 
-`requirements.txt` contains both application dependencies and pytest. Install the machine-appropriate PyTorch wheel as required by the environment. There is one dependency manifest for this project.
+`requirements.txt` contains application and test dependencies (including pinned `ultralytics==8.4.235`, `lap>=0.5.12,<0.6`, `imageio-ffmpeg>=0.5,<1`, and `psutil`). A verified Person 1 CV/tracking lockfile snapshot is recorded in `configs/requirements-cv.lock.txt`. Install the machine-appropriate PyTorch wheel as required by the environment.
 
-## 15. Model Weights Setup
+## 15. Model Weights Setup & Licensing
 
-Place YOLO weights at `models/yolo11n.pt`, or set `analysis.model` to another existing local or absolute path. Weights are ignored by Git and are not included in this repository. Startup checks the file and does not silently download it. The ONNX appearance backend also requires a separately supplied model. Review third-party model terms before redistribution or deployment.
+Place YOLO weights at `models/yolo11n.pt`, or set `analysis.model` to another existing local or absolute path. Weights are ignored by Git and are not included in this repository. Startup checks the file and does not silently download it. Model provenance, expected file size, and SHA-256 checksum (`0EBBC80D4A7680D14987A577CD21342B65ECFD94632BD9A8DA63AE6417644EE1`) are recorded in `configs/model_manifest.json` and verified by `scripts/validate_setup.py`.
+
+**Model & Framework Licensing:** Ultralytics (`ultralytics==8.4.235`, including `BYTETracker`) and YOLO11n weights are published under the **AGPL-3.0** license (or an **Ultralytics Enterprise** commercial license — see `https://www.ultralytics.com/license`). Clear licensing obligations with governance/legal owners before commercial or closed-source deployment. The ONNX appearance backend also requires a separately supplied model.
 
 ## 16. Configuration
 
@@ -179,15 +181,16 @@ For repeatable operational detection metrics and same-frame tracker comparison, 
 ```powershell
 .\.venv\Scripts\python.exe tools\person1_detection_evaluation.py --max-frames 300 --device auto
 .\.venv\Scripts\python.exe tools\compare_trackers.py --max-frames 300 --device auto
+.\.venv\Scripts\python.exe tools\person1_condition_evaluation.py --start-frame 171 --frames 120 --device auto
 .\.venv\Scripts\python.exe tools\inspect_raw_detections.py --video data\CITIC\capture1\PF.mp4 --device cpu
 .\.venv\Scripts\python.exe tools\inspect_raw_detections.py --video data\CITIC\capture1\Showroom.mp4 --device cpu
 ```
 
-The evaluation tools write timestamped results under `outputs/person1/detection/` and `outputs/person1/tracking/`. The raw detection inspector writes annotated frames and a detection CSV to a video-specific subdirectory under `outputs/raw_detection_inspection/`. The tracker comparison feeds identical YOLO detections to both trackers. These are operational/observable results only; bundled GT lacks image boxes and identity labels, so no precision/recall, IDF1, or HOTA is reported. See [Person 1 validation and manual test guide](docs/PERSON_1_VALIDATION_REPORT.md).
+The evaluation tools write timestamped results under `outputs/person1/detection/`, `outputs/person1/tracking/`, and `outputs/person1/conditions/`. The raw detection inspector writes annotated frames and a detection CSV to a video-specific subdirectory under `outputs/raw_detection_inspection/`. The tracker comparison feeds identical YOLO detections to both trackers. These are operational/observable results only; bundled GT lacks image boxes and identity labels, so no precision/recall, IDF1, or HOTA is reported. See [Person 1 validation and manual test guide](docs/PERSON_1_VALIDATION_REPORT.md).
 
 ## 20. Validation Results
 
-The Person 1 engineering audit ran **65 tests** with `.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --basetemp .pytest_tmp_person1_final2`; current detailed evidence is in [Person 1 validation](docs/PERSON_1_VALIDATION_REPORT.md). Historical validation records are in [Validation](docs/operations/validation.md) and [Validation V1](docs/operations/validation_v1.md). Video FPS and tracking IDs are not accuracy measurements.
+The latest Person 1 verification pass ran **109 automated tests** (including real local YOLO11n + ByteTrack + multi-camera bridge tests, Streamlit `app.py` render check, worker restart recovery, Windows atomic-replace retry, clock/timestamp discontinuity, and manifest checksum checks); current detailed evidence is in [Person 1 validation](docs/PERSON_1_VALIDATION_REPORT.md). Historical validation records are in [Validation](docs/operations/validation.md) and [Validation V1](docs/operations/validation_v1.md). Video FPS and tracking IDs are not accuracy measurements.
 
 ## 21. Known Limitations
 

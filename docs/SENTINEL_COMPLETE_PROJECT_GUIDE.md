@@ -214,7 +214,7 @@ flowchart TD
   N --> O[Stop capture workers and close database]
 ```
 
-Each capture worker is independent, but the bridge’s consumer loop visits cameras serially; heavy inference on one camera can delay processing another even though it does not block that camera’s capture thread or queue. Bounded queues limit backlog and losses are visible as counters/gaps. Status fields retain version 1 compatibility, including `status`, `frames`, `errors`, `last_seen`, and `epoch` (`epoch` aliases `stream_epoch`). SQLite retains `event_log(key,event_type,timestamp,camera,details_json)`.
+Each camera runs in its own isolated `CameraCaptureWorker` and `CameraProcessingWorker` thread with separate bounded capture and result queues; slow inference or a transient failure on one camera does not block another camera's capture or tracking loop. Bounded queues limit backlog and losses are visible as counters/gaps. Status fields retain version 1 compatibility, including `status`, `frames`, `errors`, `last_seen`, and `epoch` (`epoch` aliases `stream_epoch`/`tracker_epoch`), alongside additive clock/timestamp, freshness TTL, worker-restart, and `observation_segments` fields. SQLite retains `event_log(key,event_type,timestamp,camera,details_json)`.
 
 ## 7. Security and privacy boundary
 
@@ -287,7 +287,7 @@ Tests demonstrate only their assertions under their controlled inputs. Mocked tr
 - Cross-camera groups, route suggestions and event transitions are heuristic/provisional and require human review. Global labels can change in the live rolling window.
 - No automatic identity accuracy metric follows from the included world-position GT alone.
 - Source timestamps have no forward-jump limit and can be unreliable depending on the OpenCV source/backend.
-- Inference and frame processing are visited serially in the bridge; per-camera capture independence does not guarantee balanced inference latency.
+- Per-camera capture and processing workers run in Python threads (not OS child processes); Python threads cannot forcibly cancel arbitrary stuck native OpenCV/inference calls, and VRAM scales with camera count.
 - RTSP/NVR operation, physical cameras, native read timeout behavior and production deployment were not verified by this walkthrough. The recorded validation document reports fake-source reconnect testing only.
 - A saved test count or benchmark in documentation is historical evidence. This guide itself made no test, compile, UI startup, camera, model-download, or accuracy claim based on a new run.
 

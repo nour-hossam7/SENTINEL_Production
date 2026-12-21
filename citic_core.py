@@ -53,6 +53,7 @@ class Settings:
     allow_cross_camera_overlap: Optional[list] = None  # explicit pairs with overlapping views
     iou: float = 0.7  # Ultralytics NMS IoU threshold; matches the library default
     classes: Optional[list] = None  # defaults to person-only detection in YoloTracker
+    tracker_config: str = 'configs/custom_bytetrack.yaml'  # explicit ByteTrack YAML path
 
 
 def discover_dataset(root: str | Path) -> Path:
@@ -294,8 +295,10 @@ class YoloTracker:
                 f"YOLO model weights not found: {model_path}"
             )
 
-        # Load the existing project ByteTrack configuration.
-        tracker_path = project_dir / "configs" / "custom_bytetrack.yaml"
+        # Load the configured project ByteTrack configuration.
+        tracker_path = Path(getattr(cfg, "tracker_config", "configs/custom_bytetrack.yaml"))
+        if not tracker_path.is_absolute():
+            tracker_path = project_dir / tracker_path
         if not tracker_path.is_file():
             raise FileNotFoundError(
                 f"ByteTrack configuration not found: {tracker_path}"
@@ -345,6 +348,10 @@ class YoloTracker:
         self.model = shared_model if shared_model is not None else YOLO(str(model_path))
 
         # Ultralytics BYTETracker reads its settings from this namespace.
+        self.model_path = str(model_path)
+        self.model_version = model_path.name
+        self.tracker_config_path = str(tracker_path)
+        self.track_buffer_updates = int(tracker_config.get("track_buffer", 90))
         self._byte_tracker_class = BYTETracker
         self._tracker_args = tracker_args
         self.tracker = BYTETracker(
@@ -609,7 +616,13 @@ class YoloTracker:
 
     def get_performance_statistics(self) -> dict:
         """Return operational counters, not detection-accuracy metrics."""
+        stride = max(1, int(getattr(self.cfg, 'stride', 1)))
+        track_buffer = int(getattr(self, 'track_buffer_updates', 90))
         return {
+            'model_version': getattr(self, 'model_version', Path(self.cfg.model).name),
+            'tracker_config': getattr(self, 'tracker_config_path', getattr(self.cfg, 'tracker_config', 'configs/custom_bytetrack.yaml')),
+            'track_buffer_updates': track_buffer,
+            'effective_track_buffer_sec_at_25fps': round(track_buffer * stride / FPS_GT, 2),
             'inference_calls': self.inference_calls,
             'inference_successes': self.inference_successes,
             'inference_failures': self.inference_failures,
@@ -901,7 +914,9 @@ def run_analysis(dataset_root: str | Path, capture: str, cameras: list[str], cfg
                     progress((cam_index+min(1.,processed/total))/len(cameras), f'{cam_name}: {processed} frames analyzed')
         finally:
             cap.release()
-            if writer:writer.release()
+            if writer:
+                writer.release()
+                _h264_if_possible(videos_dir / f'{cam_name}.mp4')
         processing_seconds=time.perf_counter()-processing_started
         detector_stats=getattr(tracker,'get_performance_statistics',None)
         camera_stats.append({'camera':cam_name,'source':str(path),'fps':info['fps'],

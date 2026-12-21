@@ -126,7 +126,7 @@ def _verify_video(path: Path, *, expected_fps: float, expected_size: tuple[int, 
 def _process_video(source_id: str, input_path: Path, output_path: Path, tracker,
                    *, capture_factory=None, writer_factory=None,
                    progress_interval: int = 100, overwrite: bool = False,
-                   progress_callback=None) -> dict:
+                   progress_callback=None, transcode_h264: bool = False) -> dict:
     capture_factory = capture_factory or cv2.VideoCapture
     writer_factory = writer_factory or cv2.VideoWriter
     if progress_interval < 1:
@@ -227,6 +227,9 @@ def _process_video(source_id: str, input_path: Path, output_path: Path, tracker,
         )
         if not partial_path.is_file() or partial_path.stat().st_size <= 0:
             raise RuntimeError("encoded output is missing or has zero size")
+        if transcode_h264:
+            from citic_core import _h264_if_possible
+            record["h264_transcoded"] = _h264_if_possible(partial_path)
         os.replace(partial_path, output_path)
         record.update(verification)
         record["status"] = "success"
@@ -289,7 +292,8 @@ def generate_all(dataset_root: str | Path = ROOT / "data" / "CITIC",
                  model_path: str | Path = MODEL_PATH, *,
                  detector_factory=None, tracker_factory=None,
                  capture_factory=None, writer_factory=None,
-                 progress_interval: int = 100, overwrite: bool = False) -> dict:
+                 progress_interval: int = 100, overwrite: bool = False,
+                 transcode_h264: bool = False) -> dict:
     if progress_interval < 1:
         raise ValueError("progress_interval must be a positive integer")
     dataset_root = Path(dataset_root).expanduser().resolve()
@@ -375,7 +379,7 @@ def generate_all(dataset_root: str | Path = ROOT / "data" / "CITIC",
                 source_id, input_path, output_path, tracker,
                 capture_factory=capture_factory, writer_factory=writer_factory,
                 progress_interval=progress_interval, overwrite=overwrite,
-                progress_callback=update_progress,
+                progress_callback=update_progress, transcode_h264=transcode_h264,
             )
             record.update(result)
         except KeyboardInterrupt:
@@ -424,10 +428,12 @@ def main() -> int:
     parser.add_argument("--model", type=Path, default=MODEL_PATH)
     parser.add_argument("--progress-interval", type=int, default=100)
     parser.add_argument("--overwrite", action="store_true", help="Replace existing outputs after successful validation")
+    parser.add_argument("--h264", action="store_true", help="Transcode finished videos to browser-compatible H.264 using imageio-ffmpeg")
     args = parser.parse_args()
     summary = generate_all(
         args.dataset_root, args.output_root, args.model,
         progress_interval=args.progress_interval, overwrite=args.overwrite,
+        transcode_h264=args.h264,
     )
     return 0 if summary["failed_videos"] == 0 else 1
 

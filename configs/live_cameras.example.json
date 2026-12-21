@@ -28,8 +28,15 @@
     "overflow_policy": "drop_oldest",
     "retry_interval": 3.0,
     "max_retry_interval": 15.0,
+    "max_retry_attempts": null,
+    "max_worker_restarts": 3,
     "read_timeout_ms": 5000,
     "offline_timeout": 10.0,
+    "health_ttl_seconds": 5.0,
+    "max_timestamp_jump_sec": 5.0,
+    "clock_alignment_method": "host_wall_clock_unverified",
+    "clock_offset_ms": 0.0,
+    "clock_uncertainty_ms": null,
     "pace_file_sources": true
   },
   "output_dir": "live_output"

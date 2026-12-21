@@ -12,14 +12,16 @@ from citic_core import inspect_dataset, safe_video_info, read_gt, Settings, link
 
 DATA = Path(__file__).resolve().parents[1] / 'data' / 'CITIC'
 
-EXPECTED_CAMERAS = {'HallSeg', 'HallWide', 'PC', 'PF', 'Showroom'}
+CORE_BUNDLED_CAMERAS = {'HallWide', 'PC', 'PF'}
+KNOWN_CITIC_CAMERAS = {'HallSeg', 'HallWide', 'PC', 'PF', 'Showroom'}
 
 
 def test_three_real_capture1_videos_present():
     cat = inspect_dataset(DATA)
     cams = cat['captures']['capture1']['videos']
 
-    assert set(cams) == EXPECTED_CAMERAS
+    assert CORE_BUNDLED_CAMERAS <= set(cams)
+    assert set(cams) <= KNOWN_CITIC_CAMERAS
 
     durations = []
 

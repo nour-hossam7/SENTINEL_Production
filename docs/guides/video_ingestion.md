@@ -10,8 +10,15 @@ Optional top-level `ingestion` values:
 | `overflow_policy` | `drop_oldest` | `drop_oldest` favors live freshness; `drop_newest` preserves the queue backlog. Drops are counted. |
 | `retry_interval` | `retry_seconds`, then `3.0` | Initial live-source retry delay in seconds. |
 | `max_retry_interval` | at least `15.0` | Exponential retry cap in seconds. |
+| `max_retry_attempts` | `null` | Optional positive integer capping consecutive live open/read retry failures before marking camera `error`. |
+| `max_worker_restarts` | `3` | Maximum automatic camera-local restarts for a crashed capture or processing worker. |
 | `read_timeout_ms` | `5000` | Best-effort OpenCV open/read timeout request; behavior depends on the selected backend. |
 | `offline_timeout` | `10.0` | Time without a successful frame before health reports offline. |
+| `health_ttl_seconds` | `5.0` | Health snapshot freshness TTL checked by `assess_health_freshness()` and `app.py`. |
+| `max_timestamp_jump_sec` | `5.0` | Forward source-media timestamp jump threshold (seconds) that records a `timestamp_discontinuity` and starts a new tracker epoch (`null` disables). |
+| `clock_alignment_method` | `host_wall_clock_unverified` | Clock alignment provenance (`host_wall_clock_unverified`, `ntp`, `ptp`, `configured_offset`, `source_pts`). |
+| `clock_offset_ms` | `0.0` | Configured per-camera clock offset in milliseconds. |
+| `clock_uncertainty_ms` | `null` | Estimated clock uncertainty in milliseconds (`null` when unverified). |
 | `pace_file_sources` | `true` | Pace local video playback to reported source FPS. |
 
 The worker recognizes local files and marks EOF `finished`; live RTSP/HTTP sources retry. Capture workers are independent and use separate bounded queues. A slow capture read therefore does not hold another camera's queue lock or capture thread.

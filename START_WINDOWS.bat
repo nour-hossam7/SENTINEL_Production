@@ -9,16 +9,20 @@ if errorlevel 1 (
   exit /b 1
 )
 if not exist .venv\Scripts\python.exe (
-  echo [1/3] Creating Python 3.11 environment...
-  py -3.11 -m venv .venv
+  echo [1/3] Creating Python 3.12 environment...
+  py -3.12 -m venv .venv
   if errorlevel 1 (
-    echo Failed. Install Python 3.11 x64 from python.org and retry.
+    echo Python 3.12 not found; trying Python 3.11...
+    py -3.11 -m venv .venv
+  )
+  if errorlevel 1 (
+    echo Failed. Install Python 3.12 or 3.11 x64 from python.org and retry.
     pause
     exit /b 1
   )
 )
 call .venv\Scripts\activate.bat
-python -c "import streamlit, ultralytics, cv2, plotly, imageio_ffmpeg" >nul 2>nul
+python -c "import streamlit, ultralytics, lap, yaml, cv2, plotly, imageio_ffmpeg" >nul 2>nul
 if errorlevel 1 (
   echo [2/3] Installing project packages. First launch requires Internet.
   python -m pip install --upgrade pip

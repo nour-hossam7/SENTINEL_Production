@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "id": "yolo11n",
+      "path": "models/yolo11n.pt",
+      "framework": "ultralytics",
+      "framework_version_pinned": "8.4.235",
+      "size_bytes": 5613764,
+      "sha256": "0EBBC80D4A7680D14987A577CD21342B65ECFD94632BD9A8DA63AE6417644EE1",
+      "license": "AGPL-3.0 (or Ultralytics Enterprise commercial license)",
+      "license_url": "https://www.ultralytics.com/license",
+      "provenance": "Local pre-staged Ultralytics YOLO11n COCO pretrained person-detection weights (class 0). Must never be downloaded automatically at runtime.",
+      "deployment_note": "Clear AGPL-3.0 vs. Enterprise licensing terms with legal/governance owners before any commercial or closed-source deployment."
+    }
+  ],
+  "dataset_rights": {
+    "name": "CITIC-MTMC",
+    "source_url": "https://zenodo.org/records/17512043",
+    "video_license": "CC BY-NC-SA 4.0 (non-commercial, attribution, share-alike)",
+    "code_license": "MIT",
+    "deployment_note": "CITIC recordings are non-commercial research media only; replace with independently approved pilot footage for commercial or production pilots."
+  },
+  "video_encoder": {
+    "package": "imageio-ffmpeg",
+    "codec": "libx264",
+    "pixel_format": "yuv420p",
+    "container_flags": "+faststart"
+  }
+}

@@ -20,7 +20,12 @@ import cv2
 
 from citic_core import Settings, YoloTracker, ReIDOnnx, ResNet18Features, hsv_feature, summarize_tracklets, link_tracks
 from site_security import load_site, room_events, predict_next_cameras
-from video_processing import CameraManager
+from video_processing import CameraManager, DEFAULT_HEALTH_TTL_SECONDS
+from video_processing.capture import (
+    DEFAULT_MAX_TIMESTAMP_JUMP_SEC,
+    VALID_CLOCK_ALIGNMENT_METHODS,
+    _utc_iso,
+)
 from video_processing.processing import CameraProcessingWorker, FrameBudget
 
 MAX_COVERAGE_GAPS = 200
@@ -64,6 +69,11 @@ def read_config(path):
         classes = analysis['classes']
         if (not isinstance(classes, list) or any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in classes)):
             raise ValueError('analysis.classes must be a list of nonnegative class IDs or null.')
+    for key in ('min_box_width', 'min_box_height'):
+        if key in analysis:
+            val = analysis[key]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ValueError(f'analysis.{key} must be a positive integer.')
     queue_capacity = ingestion.get('queue_capacity', 4)
     if isinstance(queue_capacity, bool) or not isinstance(queue_capacity, int) or queue_capacity < 1:
         raise ValueError('ingestion.queue_capacity must be at least 1.')
@@ -73,12 +83,45 @@ def read_config(path):
         retry = float(ingestion.get('retry_interval', payload.get('retry_seconds', 3.0)))
         retry_max = float(ingestion.get('max_retry_interval', max(retry, 15.0)))
         offline_timeout = float(ingestion.get('offline_timeout', 10.0))
+        health_ttl = float(ingestion.get('health_ttl_seconds', DEFAULT_HEALTH_TTL_SECONDS))
+        clock_offset_ms = float(ingestion.get('clock_offset_ms', 0.0))
     except (TypeError, ValueError) as exc:
-        raise ValueError('ingestion retry and offline timeouts must be numeric.') from exc
+        raise ValueError('ingestion retry, clock, and health timeouts must be numeric.') from exc
     if not math.isfinite(retry) or not math.isfinite(retry_max) or retry <= 0 or retry_max < retry:
         raise ValueError('ingestion retry interval must be positive and max_retry_interval >= retry_interval.')
     if not math.isfinite(offline_timeout) or offline_timeout <= 0:
         raise ValueError('ingestion.offline_timeout must be positive.')
+    if not math.isfinite(health_ttl) or health_ttl <= 0:
+        raise ValueError('ingestion.health_ttl_seconds must be positive.')
+    if not math.isfinite(clock_offset_ms):
+        raise ValueError('ingestion.clock_offset_ms must be finite.')
+    max_retry_attempts = ingestion.get('max_retry_attempts', None)
+    if max_retry_attempts is not None and (
+        isinstance(max_retry_attempts, bool) or not isinstance(max_retry_attempts, int) or max_retry_attempts < 1
+    ):
+        raise ValueError('ingestion.max_retry_attempts must be a positive integer or null.')
+    max_worker_restarts = ingestion.get('max_worker_restarts', 3)
+    if isinstance(max_worker_restarts, bool) or not isinstance(max_worker_restarts, int) or max_worker_restarts < 0:
+        raise ValueError('ingestion.max_worker_restarts must be a nonnegative integer.')
+    max_ts_jump = ingestion.get('max_timestamp_jump_sec', DEFAULT_MAX_TIMESTAMP_JUMP_SEC)
+    if max_ts_jump is not None:
+        try:
+            max_ts_jump_val = float(max_ts_jump)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('ingestion.max_timestamp_jump_sec must be numeric or null.') from exc
+        if not math.isfinite(max_ts_jump_val) or max_ts_jump_val <= 0:
+            raise ValueError('ingestion.max_timestamp_jump_sec must be positive or null.')
+    clock_method = ingestion.get('clock_alignment_method', 'host_wall_clock_unverified')
+    if clock_method not in VALID_CLOCK_ALIGNMENT_METHODS:
+        raise ValueError(f'ingestion.clock_alignment_method must be one of {sorted(VALID_CLOCK_ALIGNMENT_METHODS)}.')
+    clock_uncertainty = ingestion.get('clock_uncertainty_ms', None)
+    if clock_uncertainty is not None:
+        try:
+            cu_val = float(clock_uncertainty)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('ingestion.clock_uncertainty_ms must be numeric or null.') from exc
+        if not math.isfinite(cu_val) or cu_val < 0:
+            raise ValueError('ingestion.clock_uncertainty_ms must be nonnegative or null.')
     read_timeout = ingestion.get('read_timeout_ms', 5000)
     if isinstance(read_timeout, bool) or not isinstance(read_timeout, int) or read_timeout < 0:
         raise ValueError('ingestion.read_timeout_ms must be a nonnegative integer.')
@@ -115,11 +158,23 @@ def _connect(value):
     return capture
 
 
+def _replace_with_retry(temp: Path, target: Path, *, attempts: int = 8, delay: float = 0.02) -> None:
+    """Atomically replace target, retrying briefly on Windows reader-lock contention."""
+    for attempt in range(attempts):
+        try:
+            temp.replace(target)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(delay * (attempt + 1))
+
+
 def _atomic_json(path, data):
     path = Path(path)
     temp = path.with_suffix('.tmp')
     temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-    temp.replace(path)
+    _replace_with_retry(temp, path)
 
 
 def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | None = None, output_dir=None):
@@ -180,8 +235,9 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
             'status': 'connecting', 'frames': 0, 'errors': 0, 'last_seen': None,
             'epoch': 0, 'processed_times': [], 'last_frame_index': None,
             'last_packet_timestamp': None, 'last_packet_monotonic': None,
+            'last_media_timestamp': None,
             'processing_latency_seconds': None, 'last_error': None,
-            'detector_metrics': None,
+            'detector_metrics': None, 'processing_worker_restarts': 0,
         }
         pipelines[name] = {
             'tracker': None, 'extractor': None, 'epoch': 0,
@@ -212,8 +268,16 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
     max_observations=max(100,int(conf.get('max_observations',10000)))
     ingest = conf.get('ingestion', {})
     retry_seconds = float(ingest.get('retry_interval', conf.get('retry_seconds', 3.0)))
-    manager = CameraManager(
-        resolved_sources,
+    max_worker_restarts = int(ingest.get('max_worker_restarts', 3))
+    health_ttl_seconds = float(ingest.get('health_ttl_seconds', DEFAULT_HEALTH_TTL_SECONDS))
+    clock_alignment_method = ingest.get('clock_alignment_method', 'host_wall_clock_unverified')
+    clock_offset_ms = float(ingest.get('clock_offset_ms', 0.0))
+    clock_uncertainty_ms = ingest.get('clock_uncertainty_ms', None)
+    if clock_uncertainty_ms is not None:
+        clock_uncertainty_ms = float(clock_uncertainty_ms)
+    min_box_width = int(opts.get('min_box_width', 12))
+    min_box_height = int(opts.get('min_box_height', 24))
+    manager_kwargs = dict(
         queue_capacity=int(ingest.get('queue_capacity', 4)),
         overflow_policy=ingest.get('overflow_policy', 'drop_oldest'),
         retry_interval=retry_seconds,
@@ -221,12 +285,23 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
         offline_timeout=float(ingest.get('offline_timeout', 10.0)),
         pace_file_sources=bool(ingest.get('pace_file_sources', True)),
         read_timeout_ms=int(ingest.get('read_timeout_ms', 5000)),
+        max_retry_attempts=ingest.get('max_retry_attempts', None),
+        max_timestamp_jump_sec=ingest.get('max_timestamp_jump_sec', DEFAULT_MAX_TIMESTAMP_JUMP_SEC),
+        clock_alignment_method=clock_alignment_method,
+        clock_offset_ms=clock_offset_ms,
+        clock_uncertainty_ms=clock_uncertainty_ms,
+        health_ttl_seconds=health_ttl_seconds,
     )
+    manager = CameraManager(resolved_sources, **manager_kwargs)
     coverage_gaps = []
     last_health_write = 0.0
-    last_analytics = {'tracklets': 0, 'linked_pairs': 0, 'recent_events': [], 'possible_next_cameras': []}
+    last_analytics = {
+        'tracklets': 0, 'linked_pairs': 0, 'recent_events': [],
+        'possible_next_cameras': [], 'observation_segments': [],
+    }
     worker_shutdown = None
     processing_worker_shutdown = None
+    run_partial = False
     result_capacity = int(ingest.get('queue_capacity', 4))
     frame_budget = FrameBudget(max_frames)
     processors = {}
@@ -240,7 +315,12 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
             metrics['errors'] = state['errors'] + metrics['failed_reads'] + metrics['failed_open_attempts']
             metrics['last_seen'] = state['last_seen']
             metrics['epoch'] = metrics['stream_epoch']
+            metrics['tracker_epoch'] = metrics['stream_epoch']
             metrics['total_processed_frames'] = state['frames']
+            if state['last_media_timestamp'] is not None:
+                metrics['last_processed_source_timestamp'] = state['last_media_timestamp']
+            else:
+                metrics['last_processed_source_timestamp'] = None
             pts = state['processed_times']
             metrics['processing_fps'] = round((len(pts) - 1) / (pts[-1] - pts[0]), 3) if len(pts) >= 2 and pts[-1] > pts[0] else None
             metrics['processing_latency_seconds'] = state['processing_latency_seconds']
@@ -262,6 +342,7 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
             metrics['processing_worker_stopped'] = not processor_health['thread_alive']
             metrics['processing_worker_errors'] = processor_health['errors']
             metrics['processing_worker_last_error'] = processor_health['last_error']
+            metrics['processing_worker_restarts'] = state['processing_worker_restarts']
             metrics['processing_result_queue_size'] = processor_health['result_queue_size']
             metrics['processing_result_queue_capacity'] = processor_health['result_queue_capacity']
             if state['last_error']:
@@ -284,23 +365,53 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
                                (key, event['type'], event['time'], event['camera'], json.dumps(event, ensure_ascii=False)))
                     emitted.add(key)
             db.commit()
+            observation_segments = []
+            for track in tracks:
+                epoch_token = 1
+                parts = str(track['key']).split(':')
+                if len(parts) >= 2 and parts[1].startswith('E') and parts[1][1:].isdigit():
+                    epoch_token = int(parts[1][1:])
+                cam_gaps = [g for g in coverage_gaps if g.get('camera_id') == track['camera']]
+                observation_segments.append({
+                    'segment_id': track['key'],
+                    'camera_id': track['camera'],
+                    'tracker_epoch': epoch_token,
+                    'start_at': _utc_iso(track['start']),
+                    'end_at': _utc_iso(track['end']),
+                    'coverage_state': 'partial' if cam_gaps else 'complete',
+                    'model_version': Path(cfg.model).name,
+                })
             last_analytics = {
                 'tracklets': len(tracks),
                 'linked_pairs': sum(candidate['status'] == 'linked' for candidate in candidates),
                 'recent_events': events[-50:],
                 'possible_next_cameras': predictions[-100:],
+                'observation_segments': observation_segments[-200:],
             }
         all_gaps = list(coverage_gaps)
         gap_keys = {(g.get('camera_id'), g.get('type'), g.get('start_timestamp')) for g in all_gaps}
         camera_health = health_snapshot()
+        any_camera_degraded = run_partial
         for camera, metrics in camera_health.items():
+            if (
+                metrics.get('status') in {'offline', 'error'}
+                or metrics.get('errors', 0) > 0
+                or metrics.get('processing_worker_restarts', 0) > 0
+                or metrics.get('capture_worker_restarts', 0) > 0
+                or bool(metrics.get('coverage_gaps'))
+            ):
+                any_camera_degraded = True
             for gap in metrics.get('coverage_gaps', []):
                 key = (camera, gap.get('type'), gap.get('start_timestamp'))
                 if key not in gap_keys:
                     all_gaps.append(gap)
                     gap_keys.add(key)
+        now_unix = time.time()
         payload = {
-            'version': 1, 'run_id': run_id, 'updated_unix': time.time(),
+            'version': 1, 'run_id': run_id, 'updated_unix': now_unix,
+            'updated_at': _utc_iso(now_unix),
+            'health_ttl_seconds': health_ttl_seconds,
+            'run_partial': any_camera_degraded,
             'processed_frames': count, 'cameras': camera_health,
             'capture_workers_stopped': worker_shutdown,
             'processing_workers_stopped': processing_worker_shutdown,
@@ -371,7 +482,7 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
                 x1, y1, x2, y2 = (int(x) for x in detection['box'])
                 x1, x2 = max(0, x1), min(width, x2)
                 y1, y2 = max(0, y1), min(height, y2)
-                if x2 - x1 < 12 or y2 - y1 < 24:
+                if x2 - x1 < min_box_width or y2 - y1 < min_box_height:
                     continue
                 extractor = pipeline['extractor']
                 if extractor is None and cfg.appearance_backend != 'hsv':
@@ -388,6 +499,9 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
                     'key': key, 'camera': camera_id,
                     'local_id': int(detection['id']), 'frame': packet.frame_index,
                     'time': packet.capture_timestamp,
+                    'media_timestamp': packet.media_timestamp,
+                    'tracker_epoch': packet.stream_epoch,
+                    'clock_uncertainty_ms': clock_uncertainty_ms,
                     'conf': float(detection.get('conf', 1)), 'feature': feature,
                     'world': None, 'box': [x1, y1, x2, y2],
                 })
@@ -400,7 +514,7 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
                 preview = out / 'previews' / f'{camera_id}.jpg'
                 temp = preview.with_suffix('.tmp.jpg')
                 cv2.imwrite(str(temp), frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
-                temp.replace(preview)
+                _replace_with_retry(temp, preview)
         except Exception as exc:
             errors += 1
             last_error = f"frame postprocessing failed: {type(exc).__name__}"
@@ -465,6 +579,8 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
         state['last_frame_index'] = result.frame_index
         state['last_packet_timestamp'] = result.capture_timestamp
         state['last_packet_monotonic'] = result.arrival_monotonic
+        if result.media_timestamp is not None:
+            state['last_media_timestamp'] = result.media_timestamp
         if not result.selected_for_processing:
             return
 
@@ -510,9 +626,11 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
         return found_any
 
     def stop_failed_processor_camera(camera_id):
+        nonlocal run_partial
         if camera_id in processor_failure_handled:
             return
         processor_failure_handled.add(camera_id)
+        run_partial = True
         state = streams[camera_id]
         worker_health = processors[camera_id].health()
         if state['last_error'] is None:
@@ -522,20 +640,77 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
         while manager.get_frame(camera_id) is not None:
             pass
 
+    def handle_processor_failure(camera_id):
+        nonlocal run_partial
+        if camera_id in processor_failure_handled:
+            return
+        state = streams[camera_id]
+        run_partial = True
+        failed_health = processors[camera_id].health()
+        state['errors'] += 1
+        state['last_error'] = failed_health['last_error'] or state['last_error'] or 'processing worker failed'
+        if state['processing_worker_restarts'] < max_worker_restarts:
+            state['processing_worker_restarts'] += 1
+            now_wall = time.time()
+            _append_coverage_gap(coverage_gaps, {
+                'camera_id': camera_id,
+                'type': 'processing_worker_restart',
+                'start_timestamp': now_wall,
+                'end_timestamp': now_wall,
+                'duration_seconds': 0.0,
+                'stream_epoch': state['epoch'],
+                'restart_attempt': state['processing_worker_restarts'],
+            })
+            # Force a fresh camera-local tracker on worker replacement.
+            pipelines[camera_id]['tracker'] = None
+            replacement = create_processor(camera_id)
+            processors[camera_id] = replacement
+            replacement.start()
+            if replacement.status() == 'error':
+                handle_processor_failure(camera_id)
+            return
+        stop_failed_processor_camera(camera_id)
+
+    def supervise_capture_workers():
+        nonlocal run_partial
+        for camera_id, worker in list(manager.workers.items()):
+            worker_health = worker.health()
+            if worker_health.get('is_file_source'):
+                continue
+            status_val = worker_health.get('status')
+            last_err = str(worker_health.get('last_error') or '')
+            # Do not restart if max_retry_attempts intentionally exhausted or stopped cleanly.
+            if status_val == 'error' and not last_err.startswith('max retry attempts'):
+                run_partial = True
+                if manager.restart_count(camera_id) < max_worker_restarts:
+                    now_wall = time.time()
+                    manager.restart_worker(camera_id)
+                    _append_coverage_gap(coverage_gaps, {
+                        'camera_id': camera_id,
+                        'type': 'capture_worker_restart',
+                        'start_timestamp': now_wall,
+                        'end_timestamp': now_wall,
+                        'duration_seconds': 0.0,
+                        'stream_epoch': manager.workers[camera_id].health().get('stream_epoch', 0),
+                        'restart_attempt': manager.restart_count(camera_id),
+                    })
+
     try:
         manager.start()
         for camera_id in streams:
             processors[camera_id] = create_processor(camera_id)
             processors[camera_id].start()
             if processors[camera_id].status() == 'error':
-                stop_failed_processor_camera(camera_id)
+                handle_processor_failure(camera_id)
 
         shutdown_requested = False
         while True:
             processed_any = drain_results()
-            for camera_id, processor in processors.items():
+            for camera_id, processor in list(processors.items()):
                 if processor is not None and processor.status() == 'error':
-                    stop_failed_processor_camera(camera_id)
+                    handle_processor_failure(camera_id)
+            if not shutdown_requested:
+                supervise_capture_workers()
 
             if not shutdown_requested:
                 if frame_budget.exhausted:

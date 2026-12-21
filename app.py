@@ -15,6 +15,7 @@ import streamlit as st
 
 from citic_core import (CAMERAS, Settings, inspect_dataset, read_gt, safe_video_info,
                          run_analysis, load_run, zip_run)
+from video_processing import assess_health_freshness
 
 st.set_page_config(page_title='SENTINEL V1 | CITIC',page_icon='🛡️',layout='wide',initial_sidebar_state='expanded')
 st.markdown('''<style>
@@ -473,6 +474,14 @@ python live_bridge.py --config configs/live_cameras.example.json
     if output.exists():
         try:
             status=json.loads(output.read_text(encoding='utf-8'))
+            freshness=assess_health_freshness(status)
+            if freshness['stale']:
+                age_text=f"{freshness['age_seconds']:.1f}s old" if freshness['age_seconds'] is not None else "timestamp unavailable"
+                st.error(f"STALE camera health snapshot ({age_text}; TTL {freshness['ttl_seconds']:.1f}s). Verify that live_bridge.py is running.")
+            else:
+                st.success(f"Bridge health snapshot is fresh ({freshness['age_seconds']:.1f}s old; TTL {freshness['ttl_seconds']:.1f}s).")
+            if status.get('run_partial'):
+                st.warning('Partial run flagged: one or more cameras experienced errors, outages, or worker restarts.')
             st.metric('Processed frames',status.get('processed_frames',0))
             dataframe([{'Camera':cam,**values} for cam,values in status.get('cameras',{}).items()])
             st.caption('All global IDs are provisional within the live rolling window, not persistent verified identities.')

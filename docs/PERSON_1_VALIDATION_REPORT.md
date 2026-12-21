@@ -284,3 +284,67 @@ Fresh final checks from the existing `.venv`:
 - The diagnostic script `tools/real_tracking_diagnostics.py` is a fixed-run script, not a CLI. An attempted `--help` smoke check started it and it wrote its configured ignored artifacts under `outputs/` (preview MP4, CSV diagnostics and debug frames). The process was stopped; those files were left in place and are not part of the validated `outputs/videos/` batch. No source, dataset, model, or `outputs/videos/` file was touched by this attempt.
 
 The 15-video summary records CPU processing at a mean effective 12.709 FPS (range 10.4805–15.6934 FPS) over 66,768 frames and 5,299.67 processing seconds. This is below the sources' 25 FPS and does not support a real-time 25 FPS claim. CUDA is available in this environment (NVIDIA GeForce RTX 4060 Laptop GPU). Previously collected CPU/GPU measurements in section 4 were reviewed but not rerun: the short HallWide comparison reported 13.792 ByteTrack pipeline FPS on CPU and 40.949 FPS on CUDA, with a separate BoT-SORT comparison of 8.817 FPS CPU and 25.372 FPS CUDA. These are single short runs, not accuracy or deployment-capacity evidence. Physical camera/RTSP behavior, long-running day continuity, image-space detection metrics and identity metrics remain unverified.
+
+
+## 11. Person 1 Hardening & Full Completion Pass (21 December 2026)
+
+This pass closed every actionable Person 1 engineering gap identified in the audit against the SENTINEL Production Engineering Plan (pp. 2–8, 12–15):
+
+1. **Packaging, Manifest & Licensing (`configs/model_manifest.json`, `configs/requirements-cv.lock.txt`, `requirements.txt`, `START_WINDOWS.bat`, `scripts/validate_setup.py`, `README.md`):**
+   - Added machine-readable `configs/model_manifest.json` recording `models/yolo11n.pt` size (`5,613,764` bytes), SHA-256 (`0EBBC80D4A7680D14987A577CD21342B65ECFD94632BD9A8DA63AE6417644EE1`), provenance, **Ultralytics AGPL-3.0 / Enterprise** license notice, CITIC `CC BY-NC-SA 4.0` non-commercial notice, and `imageio-ffmpeg` `libx264` encoder metadata.
+   - Aligned `requirements.txt` (`Pillow>=10,<14`, explicit `psutil>=5.9,<8`) with `.venv` and exported exact CV/tracking lockfile `configs/requirements-cv.lock.txt`.
+   - Aligned `START_WINDOWS.bat` to Python 3.12 (with 3.11 fallback) and added `lap` and `yaml` to its import check.
+   - Upgraded `scripts/validate_setup.py` to verify `lap`, `yaml`, `imageio_ffmpeg` (`libx264`), and `models/yolo11n.pt` SHA-256 against `configs/model_manifest.json`.
+   - Enabled best-effort H.264 transcoding (`_h264_if_possible`) on offline per-camera local-ID videos in `citic_core.py` and added opt-in `--h264` support to `tools/generate_person1_videos.py`.
+
+2. **Clock Sync/Uncertainty, Source Timestamps, Discontinuities & Stale-Health Freshness (`video_processing/capture.py`, `video_processing/__init__.py`, `live_bridge.py`, `app.py`):**
+   - Added `CameraHealth` Technical Plan p. 7 fields (`state`, `updated_at`, `last_frame_at`, `tracker_epoch`, `gap_intervals`, `clock_alignment_method`, `clock_offset_ms`, `clock_uncertainty_ms`, `clock_sync_verified`, `health_ttl_seconds`) while preserving all v1 keys.
+   - Propagated `media_timestamp`, `tracker_epoch`, and `clock_uncertainty_ms` into bridge observations, camera health (`last_source_timestamp`, `last_processed_source_timestamp`), and additive `observation_segments` contract rows.
+   - Added explicit timestamp-discontinuity detection (non-positive source timestamps after frame 1, backward source jumps, configurable `max_timestamp_jump_sec` forward jumps, and backward wall-clock steps), counting discontinuities and segmenting the tracker epoch on material jumps.
+   - Added `assess_health_freshness()` and wired stale-snapshot warnings plus `run_partial` alerts into `app.py` Tab 7.
+
+3. **Bounded Retries & Automatic Camera-Local Worker Restart Supervision (`video_processing/capture.py`, `live_bridge.py`):**
+   - Added optional `max_retry_attempts` to bound live reconnection retries when configured.
+   - Added `CameraManager.restart_worker(camera_id)` and bounded `max_worker_restarts` (default `3`) supervision in `live_bridge.py` so crashed `CameraCaptureWorker` or `CameraProcessingWorker` instances are restarted camera-locally with a fresh tracker epoch and explicit `capture_worker_restart` / `processing_worker_restart` coverage gaps while sibling cameras continue uninterrupted.
+
+4. **Configurable Tracker & Challenging-Condition Stress Evaluation (`citic_core.py`, `tools/person1_condition_evaluation.py`):**
+   - Made `Settings.tracker_config` configurable, exposed `model_version`, `track_buffer_updates`, and `effective_track_buffer_sec_at_25fps` in `YoloTracker.get_performance_statistics()`, and made `min_box_width`/`min_box_height` configurable in `live_bridge.py`.
+   - Executed `tools/person1_condition_evaluation.py --start-frame 171 --frames 120 --device auto` on `data/CITIC/capture1/HallWide.mp4` across 6 conditions (saved in `outputs/person1/conditions/condition_eval_20261220T231208Z.json`):
+
+| Condition | Tracked Dets | Retention vs Baseline | Unique IDs | Median Conf | Max Bridged Gap | Inference FPS |
+|---|---:|---:|---:|---:|---:|---:|
+| `baseline` | 111 | 1.000 | 1 (`[1]`) | 0.8583 | 3 | 26.25 (incl. warmup) |
+| `low_light` | 120 | 1.081 | 1 (`[1]`) | 0.8622 | 0 | 64.40 |
+| `bright_glare` | 114 | 1.027 | 1 (`[1]`) | 0.8313 | 3 | 68.59 |
+| `low_quality_blur_jpeg` | 120 | 1.081 | 1 (`[1]`) | 0.8633 | 0 | 60.42 |
+| `small_distant_scale` (0.5x) | 120 | 1.081 | 1 (`[1]`) | 0.7624 | 0 | 69.49 |
+| `partial_occlusion` (20-frame bar) | 94 | 0.847 | 1 (`[1]`) | 0.8370 | 20 | 74.53 |
+
+5. **Expanded Automated Verification (`tests/test_real_yolo_bytetrack_integration.py`, `tests/test_person1_hardening.py`, `tests/test_bundled_real_media.py`):**
+   - Full automated test suite: **107 passed** (including real local YOLO11n + `lap`-backed ByteTrack on real CITIC video and real two-camera `live_bridge.py` execution with previews, plus worker restart, clock/timestamp discontinuity, stale health freshness, retry-cap, and manifest checksum tests).
+   - Fixed `tests/test_bundled_real_media.py` to assert the 3 guaranteed capture1 cameras (`HallWide`, `PC`, `PF`) as a subset rather than failing if optional cameras are absent.
+
+6. **Remaining External / Hardware-Dependent Boundaries (Not Executable Without External Infrastructure):**
+   - Physical IP camera / RTSP NVR field testing and OS-level hard timeout enforcement remain dependent on live camera hardware/network infrastructure.
+   - Image-space detection/tracking accuracy metrics (`mAP`, precision/recall, `IDF1`, `HOTA`, ID-switch rate) remain dependent on acquiring camera-space labeled ground-truth annotations (CITIC MOT15 provides floor `(x, y, z)` only).
+   - Clean-environment install of UI packages (`streamlit`, `pandas`, `plotly`) requires running `pip install -r requirements.txt` on a target host with package access.
+
+
+## 12. UI Installation, Physical Webcam & Live Network-Stream Disconnect Verification (21 December 2026)
+
+1. **Full `.venv` Alignment (`streamlit==1.68.0`, `pandas==2.3.3`, `plotly==6.9.0`):**
+   - Installed missing UI dependencies into `.venv` without altering PyTorch CUDA `2.14.1+cu126` or `ultralytics==8.4.235`.
+   - `pip check` reported `No broken requirements found.`
+   - `validate_setup.py data\CITIC` reported **`[OK]` on all 13/13 packages** (10 core CV/tracking + 3 UI), `libx264=yes`, `models/yolo11n.pt` SHA-256 verified, and all 15 CITIC videos verified.
+   - `app.py` verified via `streamlit.testing.v1.AppTest.from_file('app.py').run()` (`0` exceptions, all 8 tabs rendered) and live HTTP server probe (`/_stcore/health` → `200 ok`, `/` → `200`, `7,863` bytes).
+
+2. **Physical Webcam Verification (`outputs/person1/webcam_live_verification.json`):**
+   - Opened physical webcam index `0` (`MSMF`, `640×480`) and ran real `YoloTracker` (`models/yolo11n.pt`, `device=0` RTX 4060, `BYTETracker` + `lap 0.5.14`) across 30 live frames: `30/30` person detections, **1 persistent Track ID (`[1]`)**, `0` inference failures, `0` tracking failures (`0.0511s` total ByteTrack update time). No webcam images were saved to disk.
+
+3. **Real Two-Camera Live Network-Stream Disconnect/Reconnect Test (`tools/live_stream_disconnect_test.py`):**
+   - Uncovered and fixed a real Windows concurrent-reader bug in `live_bridge.py`: `_atomic_json()` and preview writes could fail with `[WinError 5] Access is denied` when `app.py` or a health poller held `bridge_status.json` open during `Path.replace()`. Added bounded retry helper `_replace_with_retry()` plus a regression test.
+   - Re-ran two real localhost HTTP MJPEG streams (`FFMPEG` backend) streaming CITIC frames into `live_bridge.run_bridge()` with real `models/yolo11n.pt` + ByteTrack on GPU (`outputs/person1/live_stream_test/live_stream_disconnect_report_20261220T232848Z.json`):
+     - Force-disconnected `CAM_01` at the TCP socket level after frame 7 (`CAM_02` at frame 8).
+     - `CAM_01` logged `failed_reads: 1`, `failed_open_attempts: 2`, entered `reconnecting`, and recorded an explicit `3.281s` `capture_outage` gap.
+     - While `CAM_01` was down, `CAM_02` continued uninterrupted (`8 → 33` frames during outage; `63` total frames, `101` detections, `stream_epoch: 1`, `0` reconnect attempts, `0` failures).
+     - After restoring `CAM_01`, it reconnected cleanly (`stream_epoch: 2`, `successful_reconnections: 1`), created a fresh tracker instance (`18` post-reconnect frames @ `55.1` inf FPS, `0.032s` latency, `0` failures), wrote previews for both cameras, and flagged `run_partial: true`.
