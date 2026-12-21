@@ -348,3 +348,32 @@ This pass closed every actionable Person 1 engineering gap identified in the aud
      - `CAM_01` logged `failed_reads: 1`, `failed_open_attempts: 2`, entered `reconnecting`, and recorded an explicit `3.281s` `capture_outage` gap.
      - While `CAM_01` was down, `CAM_02` continued uninterrupted (`8 → 33` frames during outage; `63` total frames, `101` detections, `stream_epoch: 1`, `0` reconnect attempts, `0` failures).
      - After restoring `CAM_01`, it reconnected cleanly (`stream_epoch: 2`, `successful_reconnections: 1`), created a fresh tracker instance (`18` post-reconnect frames @ `55.1` inf FPS, `0.032s` latency, `0` failures), wrote previews for both cameras, and flagged `run_partial: true`.
+
+## 13. Clean-Environment Verification, Detection/MOT Evaluators & Multi-Camera Benchmark (21 December 2026)
+
+1. **Clean Python 3.12 `.venv` Verification (Linux x86_64, 4 vCPU, 15.64 GB RAM, CPU-only):**
+   - Created a fresh `.venv` from scratch, installed CPU PyTorch (`torch==2.16.0+cpu`, `torchvision==0.29.2+cpu`) and `requirements.txt` (`ultralytics==8.4.235`, `lap==0.5.14`, `opencv-python==5.1.0.95`, `imageio-ffmpeg==0.8.2`, `streamlit==1.68.0`, `pandas==2.3.3`, `plotly==6.9.0`, `psutil==7.2.2`, `pytest==9.2.0`).
+   - `pip check` reported `No broken requirements found.`
+   - `scripts/validate_setup.py` verified **11/11 core packages**, **3/3 UI packages**, FFmpeg `libx264=yes`, and **5/5 configuration files** (`custom_bytetrack.yaml`, `custom_botsort.yaml`, `site_example.json`, `live_cameras.example.json`, `model_manifest.json`), and exited non-zero honestly when gitignored `models/yolo11n.pt` was absent locally.
+   - Compiled all **49 project Python files** cleanly (`py_compile`).
+
+2. **Person 1 Engineering Additions & Hardening:**
+   - Created `video_processing/evaluation.py`: exact COCO-style bounding-box detection evaluator (`evaluate_detections`: Precision, Recall, F1, mAP@0.5, mAP@0.5:0.95, FPR, FNR, latency percentiles, FPS), single-camera MOT evaluator (`evaluate_single_camera_tracking`: MOTA, MOTP, IDF1, HOTA, DetA, AssA, LocA, IDSW, Track Fragmentation, MT/PT/ML), and strict COCO JSON / MOT2D loaders that explicitly reject world-only CITIC MOT15 files.
+   - Wired `--annotations`, `--conf`, `--iou`, `--imgsz`, `model_sha256`, `dataset_info`, and latency percentiles into `tools/person1_detection_evaluation.py` and `--gt-mot` + `model_sha256` into `tools/compare_trackers.py`.
+   - Hardened `YoloTracker` (`imgsz` validation, 2D/3D frame shape validation, finite box/score filtering, per-frame duplicate/invalid active track ID protection, `reset()`, corrupt weight error wrapping, `model_sha256`), blocked silent runtime downloads in `ResNet18Features`, and added `get_appearance_backend_info()`.
+   - Added integer webcam `device_index` support in `CameraCaptureWorker` and `live_bridge.py`, plus `expected_fps`, `downtime_seconds`, `queue_delay_seconds`, `timestamp_source`, and `clock_uncertainty_ms` propagation.
+
+3. **Multi-Camera Pipeline Benchmark (`tools/benchmark_pipeline.py --cameras 1 2 4 --frames 40`):**
+   - Saved artifact: `outputs/benchmarks/pipeline_benchmark_20261221T153557Z.json` (4 vCPU CPU-only host, unpaced local synthetic streams feeding real Ultralytics `BYTETracker + lap`, without local `models/yolo11n.pt`):
+     - `1 camera`: `84.60` agg FPS, `1.70 ms` tracking latency, `13.3 ms` queue delay, `1.84 ms` event gen, `337.8 MB` RSS.
+     - `2 cameras`: `106.60` agg FPS (`53.30` FPS/cam), `4.55 ms` tracking latency, `43.7 ms` queue delay, `2.68 ms` event gen, `345.4 MB` RSS.
+     - `4 cameras`: `119.43` agg FPS (`29.86` FPS/cam), `22.38 ms` tracking latency, `202.6 ms` queue delay, `4.65 ms` event gen, `359.7 MB` RSS.
+     - Simulated live-stream disconnect/reconnect recovery: `0.151s` (`stream_epoch: 2`, `downtime_seconds: 0.151s`).
+
+4. **Automated Test Suite (`pytest`):**
+   - Fixed a thread-scheduling race in `tests/test_live_bridge_processing.py::test_slow_camera_processing_does_not_delay_other_camera` and clean-checkout media guards in `tests/test_bundled_real_media.py` and `tests/test_person1_hardening.py`.
+   - Final full suite: **139 passed, 3 skipped, 0 failed** (3 skipped = local gitignored `models/yolo11n.pt` + CITIC `.mp4` tests).
+
+5. **Status Boundary (Implemented & Software-Tested vs. Deferred Real-World Validation):**
+   - **Implemented and software-tested:** Local YOLO11n detection wrapper and validation, ByteTrack integration (`lap`-backed) and lifecycle controls, 2D detection & single-camera MOT evaluators (`video_processing/evaluation.py`), per-camera file/webcam/RTSP ingestion, bounded queues, worker restart supervision, camera health and clock-uncertainty contracts, and clean Python 3.12 CPU installation (`validate_setup.py`).
+   - **Deferred real-world validation (not missing software):** Real YOLO inference on locally staged weights and approved footage (in clean checkouts without gitignored weights/videos), real-video 2D detection (`mAP`/P/R/F1) and MOT (`IDF1`/`HOTA`/`MOTA`) metrics requiring 2D image-space ground truth, physical webcam and RTSP/NVR field testing, and real CUDA GPU multi-camera capacity benchmarking. Historical Windows RTX 4060 single-stream and localhost MJPEG runs in Sections 4, 10, 11, and 12 are preserved with their exact local hardware context and are not generalized to unmeasured multi-camera deployments.

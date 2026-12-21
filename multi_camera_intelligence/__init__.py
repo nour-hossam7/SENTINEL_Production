@@ -9,26 +9,34 @@ from .association import (
 from .evaluation import (
     evaluate_event_detection,
     evaluate_tracking_continuity,
+    extract_failure_examples,
     run_calibration_and_holdout_evaluation,
+    verify_no_split_leakage,
 )
 from .metadata import (
     EvidenceRef,
     ObservationSegment,
     RuleEvent,
+    TrackingObservation,
     VALID_ASSOCIATION_OUTCOMES,
+    VALID_EVENT_STATUSES,
     VALID_EVIDENCE_STATUSES,
     VALID_QUALITY_STATES,
     VALID_REVIEW_STATES,
     build_evidence_ref,
     make_evidence_id,
     make_idempotent_event_id,
+    normalize_review_state,
+    update_review_state,
     utc_iso,
+    validate_observation_contract,
 )
 from .rules import (
     AggregateOccupancyRule,
     RuleEngine,
     ZoneDwellRule,
     deduplicate_events,
+    merge_or_update_events,
 )
 
 __all__ = [
@@ -38,7 +46,9 @@ __all__ = [
     "ObservationSegment",
     "RuleEngine",
     "RuleEvent",
+    "TrackingObservation",
     "VALID_ASSOCIATION_OUTCOMES",
+    "VALID_EVENT_STATUSES",
     "VALID_EVIDENCE_STATUSES",
     "VALID_QUALITY_STATES",
     "VALID_REVIEW_STATES",
@@ -50,8 +60,14 @@ __all__ = [
     "deduplicate_events",
     "evaluate_event_detection",
     "evaluate_tracking_continuity",
+    "extract_failure_examples",
     "make_evidence_id",
     "make_idempotent_event_id",
+    "merge_or_update_events",
+    "normalize_review_state",
     "run_calibration_and_holdout_evaluation",
+    "update_review_state",
     "utc_iso",
+    "validate_observation_contract",
+    "verify_no_split_leakage",
 ]

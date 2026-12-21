@@ -57,3 +57,7 @@ When `YoloTracker` identifies a detector inference failure, the bridge advances 
 ## Shutdown
 
 `run_bridge()` stops capture and processing workers in `finally`, drains completed processing results, writes a final status snapshot, and closes SQLite. The coordinator alone mutates aggregate state and writes SQLite/status JSON. Processing threads are daemon threads; the bridge reports per-camera stop success after its bounded join period. Python threads cannot safely cancel an arbitrary stalled native tracking or post-processing call, so a worker that exceeds that period may remain alive until process exit. Process isolation is a future option if hard cancellation becomes mandatory.
+
+## Person 3 Backend & Database Boundary
+
+The Person 3 FastAPI backend (`backend/app/`) operates as an isolated downstream service layer above Person 1 and Person 2. It persists normalized relational records in PostgreSQL (via SQLAlchemy 2.x and Alembic migrations), enforces authentication/MFA/RBAC, reads `bridge_status.json` and `events.sqlite3` without blocking capture threads, exposes `/api/v1/*` endpoints, records append-only audit logs, and dispatches downstream notifications via an isolated transactional outbox worker (`backend/app/workers/outbox_worker.py`). See [Backend Architecture](backend_architecture.md).

@@ -191,16 +191,56 @@ The evaluation tools write timestamped results under `outputs/person1/detection/
 
 ## 20. Validation Results
 
-The latest verification pass ran **121 automated tests** (covering Person 1 real local YOLO11n + ByteTrack + multi-camera bridge + Streamlit `app.py` render + worker restart/health hardening, and Person 2 cross-camera association, clock uncertainty, versioned rule engine, coverage-gap handling, and calibration/holdout evaluation); see [Person 1 validation](docs/PERSON_1_VALIDATION_REPORT.md) and [Person 2 evaluation report](docs/PERSON_2_EVALUATION_REPORT.md). Historical validation records are in [Validation](docs/operations/validation.md) and [Validation V1](docs/operations/validation_v1.md). Video FPS and tracking IDs are not accuracy measurements.
+The latest clean-environment verification pass (Python 3.12 CPU `.venv`) ran **139 passed, 3 skipped, 0 failed** automated tests covering:
 
-## 21. Known Limitations
+- **Implemented and software-tested:** Person 1 YOLO11n/ByteTrack hardening, 2D detection & single-camera MOT evaluators, webcam/RTSP/file ingestion, bounded queues, worker restart/health/clock contracts, Streamlit `app.py` render; Person 2 cross-camera association, monotonic appearance similarity, entry/exit zones, overlapping-camera occupancy, versioned rule engine, coverage-gap handling, split-leakage guard, calibration/holdout evaluation, and full Person 1 → Person 2 integration.
+- **Skipped (require locally staged gitignored assets):** 3 real-media tests requiring locally staged `models/yolo11n.pt` and CITIC `.mp4` files.
 
-- Person identity, cross-camera association accuracy, mAP, IDF1, HOTA, precision/recall, and security-event accuracy are not established.
-- CITIC ground truth contains floor/world coordinates, not camera bounding boxes and identity labels for these metrics.
-- Duplicate filtering may suppress distinct people with heavily overlapping boxes; no false-suppression rate is claimed.
-- Repeated detector failures can age tracks out. A failed frame cannot be reconstructed by the empty-update recovery policy.
-- Real camera/RTSP/NVR behavior, other hardware, a clean installation, and long-running deployment have not been validated.
-- There is no production authentication/RBAC, SIEM/VMS integration, or privacy/security certification.
+See [Person 1 validation](docs/PERSON_1_VALIDATION_REPORT.md), [Person 2 evaluation report](docs/PERSON_2_EVALUATION_REPORT.md), and [Person 1 & Person 2 Final Git Audit](docs/PERSON_1_PERSON_2_FINAL_GIT_AUDIT.md). Historical validation records are in [Validation](docs/operations/validation.md) and [Validation V1](docs/operations/validation_v1.md). Video FPS and tracking IDs are not accuracy measurements.
+
+## 21. Known Limitations & Deferred Real-World Validation
+
+- **Deferred real-world validation (software implemented; awaiting external data/hardware):**
+  - Real YOLO inference accuracy and operational runs require locally staged `models/yolo11n.pt` and approved footage.
+  - Real-video 2D detection (`mAP`, precision/recall/F1) and single-camera MOT (`IDF1`, `HOTA`, `MOTA`) require image-space 2D annotations (bundled CITIC GT contains floor/world coordinates only).
+  - Real-site cross-camera identity accuracy and production person-ReID validation require consented pilot footage with cross-camera identity labels and vetted local Re-ID weights (synthetic staged benchmarks do not prove real-world site accuracy).
+  - Physical webcam, RTSP/NVR stream resilience, CUDA GPU multi-camera capacity benchmarking, and long-running deployment validation require target site hardware and infrastructure.
+  - Real PostgreSQL database deployment/restore drills, live external OIDC Identity Provider integration, and real vendor VMS/NVR connectivity remain deferred pending external infrastructure (Person 3 software layer is implemented and verified with Alembic migrations, SQLite isolated tests, and `MockVMSAdapter`).
+- **Operational & product boundaries:**
+  - Duplicate filtering may suppress distinct people with heavily overlapping boxes; no false-suppression rate is claimed.
+  - Repeated detector failures can age tracks out. A failed frame cannot be reconstructed by the empty-update recovery policy.
+  - There is no privacy/security certification or Person 4 Frontend/RAG/LLM subsystem yet.
+
+## 21b. Project Status by Subsystem & Person 3 Backend Quickstart
+
+| Subsystem | Scope | Current Status | Starting Documentation |
+|---|---|---|---|
+| **Person 1** | Computer Vision & Video Processing | Software complete & tested (real-media/GPU/RTSP validation deferred) | [Person 1 Validation Report](docs/PERSON_1_VALIDATION_REPORT.md) |
+| **Person 2** | Multi-Camera Tracking & Event Intelligence | Software complete & tested (real-site pilot calibration deferred) | [Person 2 Evaluation Report](docs/PERSON_2_EVALUATION_REPORT.md) |
+| **Person 3** | Backend, Database, VMS Abstraction & Security | Software/API complete & tested (`31/31` backend tests; `17` tables; live PG/OIDC/VMS deferred) | [Person 3 Final Report](docs/PERSON_3_FINAL_REPORT.md) |
+| **Person 4** | Frontend, Dashboard, RAG & AI Assistant | **Not Started** (handover ready) | **[Person 4 Backend Handover](docs/handover/PERSON_4_BACKEND_HANDOVER.md)** |
+
+### Separated Dependency Paths (Python 3.12 Verified)
+
+1. **Core CV / Person 1 & Person 2:** `pip install -r requirements.txt` (after installing platform CPU/CUDA PyTorch)
+2. **Backend / Person 3 Runtime:** `pip install -r requirements-backend.txt`
+3. **Automated Tests & QA:** `pip install -r requirements-test.txt`
+
+### Running the Person 3 Backend Locally
+
+```bash
+.venv/bin/pip install -r requirements-backend.txt -r requirements-test.txt
+cp .env.example .env  # set SENTINEL_DATABASE_URL (PostgreSQL or local dev SQLite) & SENTINEL_JWT_SECRET_KEY
+.venv/bin/alembic -c backend/alembic.ini upgrade head
+.venv/bin/python -m backend.app.db.bootstrap_dev
+.venv/bin/uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+# Optional isolated outbox worker:
+.venv/bin/python -m backend.app.workers.outbox_worker
+```
+
+- **Full Documentation Index:** [docs/README.md](docs/README.md)
+- **Person 4 Start Here:** [Person 4 Backend Handover](docs/handover/PERSON_4_BACKEND_HANDOVER.md), [API Integration Examples](docs/handover/API_INTEGRATION_EXAMPLES.md), and [Database Integration Guide](docs/handover/DATABASE_INTEGRATION_GUIDE.md)
+- **Audits & Release Manifest:** [Release Readiness](docs/RELEASE_READINESS.md), [Final Repository Audit](docs/audit/FINAL_REPOSITORY_AUDIT.md), [Repository Cleanup Report](docs/audit/REPOSITORY_CLEANUP_REPORT.md), [Requirements Traceability Matrix](docs/audit/REQUIREMENTS_TRACEABILITY_MATRIX.md), and [Final Validation Report](docs/audit/FINAL_VALIDATION_REPORT.md)
 
 ## 22. Development Guidelines
 

@@ -48,10 +48,15 @@ def read_config(path):
     if any(not isinstance(n,str) or not n.replace('_','').isalnum() for n in names) or len(set(names)) != len(names):
         raise ValueError('Camera names must be distinct letters/digits/underscores.')
     for item in payload['sources']:
-        if ('env_var' in item) == ('path' in item):
-            raise ValueError(f"{item['name']}: configure exactly one of env_var or path.")
+        configured_kinds = [k for k in ('env_var', 'path', 'device_index') if k in item]
+        if len(configured_kinds) != 1:
+            raise ValueError(f"{item['name']}: configure exactly one of env_var, path, or device_index.")
         if 'env_var' in item and not str(item['env_var']).isidentifier():
             raise ValueError('env_var must be a valid environment variable name.')
+        if 'device_index' in item:
+            dev = item['device_index']
+            if isinstance(dev, bool) or not isinstance(dev, int) or dev < 0:
+                raise ValueError(f"{item['name']}: device_index must be a nonnegative integer.")
     ingestion = payload.setdefault('ingestion', {})
     if not isinstance(ingestion, dict):
         raise ValueError('ingestion must be a JSON object.')
@@ -136,6 +141,8 @@ def read_config(path):
 
 
 def _source_value(source, config_dir=None):
+    if 'device_index' in source:
+        return int(source['device_index'])
     if 'env_var' in source:
         val = os.getenv(source['env_var'])
         if not val:
@@ -237,8 +244,10 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
             'epoch': 0, 'processed_times': [], 'last_frame_index': None,
             'last_packet_timestamp': None, 'last_packet_monotonic': None,
             'last_media_timestamp': None,
+            'queue_delay_seconds': None,
             'processing_latency_seconds': None, 'last_error': None,
             'detector_metrics': None, 'processing_worker_restarts': 0,
+            'recording_locator': str(uri) if ('path' in source and isinstance(uri, str)) else None,
         }
         pipelines[name] = {
             'tracker': None, 'extractor': None, 'epoch': 0,
@@ -326,6 +335,7 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
                 metrics['last_processed_source_timestamp'] = None
             pts = state['processed_times']
             metrics['processing_fps'] = round((len(pts) - 1) / (pts[-1] - pts[0]), 3) if len(pts) >= 2 and pts[-1] > pts[0] else None
+            metrics['queue_delay_seconds'] = state['queue_delay_seconds']
             metrics['processing_latency_seconds'] = state['processing_latency_seconds']
             metrics['detector'] = state['detector_metrics'] or {
                 'inference_calls': state['frames'],
@@ -379,12 +389,18 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
                 for cam, metrics in camera_health.items()
                 if metrics.get('clock_uncertainty_ms') is not None
             }
+            safe_locators = {
+                cam: state['recording_locator']
+                for cam, state in streams.items()
+                if state.get('recording_locator')
+            }
             tracks = summarize_tracklets([dict(o) for o in observations], cfg.min_track_samples, cfg.max_track_idle_sec)
             mapping, candidates = link_tracks(
                 tracks,
                 cfg,
                 coverage_gaps=all_gaps,
                 camera_clock_uncertainty_ms=cam_unc_map or None,
+                recording_locators=safe_locators or None,
             )
             for track in tracks:
                 track['global_id'] = mapping.get(track['key'], 'unmatched')
@@ -424,8 +440,14 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
                 site_id=run_id,
                 zone_rules=live_zone_rules,
                 occupancy_rules=live_occ_rules,
+                recording_locators=safe_locators,
                 camera_clock_uncertainty_ms=cam_unc_map,
-            ).evaluate(observations, coverage_gaps=all_gaps, now_unix=time.time())
+            ).evaluate(
+                observations,
+                coverage_gaps=all_gaps,
+                now_unix=time.time(),
+                association_result={'mapping': mapping, 'candidates': candidates},
+            )
             observation_segments = []
             for track in tracks:
                 epoch_token = 1
@@ -527,6 +549,8 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
         observations_for_frame = []
         try:
             height, width = frame.shape[:2]
+            ts_source = getattr(packet, 'timestamp_source', clock_alignment_method)
+            pkt_unc_ms = getattr(packet, 'clock_uncertainty_ms', clock_uncertainty_ms)
             for detection in detections:
                 x1, y1, x2, y2 = (int(x) for x in detection['box'])
                 x1, x2 = max(0, x1), min(width, x2)
@@ -543,16 +567,27 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
                 feature = extractor(frame, [x1, y1, x2, y2]) if extractor else hsv_feature(
                     frame, [x1, y1, x2, y2]
                 )
-                key = f"{camera_id}:E{packet.stream_epoch}:L{int(detection['id'])}"
+                lid = int(detection['id'])
+                conf_val = float(detection.get('conf', 1))
+                key = f"{camera_id}:E{packet.stream_epoch}:L{lid}"
                 observations_for_frame.append({
-                    'key': key, 'camera': camera_id,
-                    'local_id': int(detection['id']), 'frame': packet.frame_index,
-                    'time': packet.capture_timestamp,
+                    'key': key, 'track_segment_id': key,
+                    'camera': camera_id, 'camera_id': camera_id,
+                    'local_id': lid, 'local_track_id': lid,
+                    'frame': packet.frame_index, 'frame_id': packet.frame_index,
+                    'time': packet.capture_timestamp, 'frame_timestamp': packet.capture_timestamp,
+                    'timestamp_source': ts_source,
                     'media_timestamp': packet.media_timestamp,
                     'tracker_epoch': packet.stream_epoch,
-                    'clock_uncertainty_ms': clock_uncertainty_ms,
-                    'conf': float(detection.get('conf', 1)), 'feature': feature,
-                    'world': None, 'box': [x1, y1, x2, y2],
+                    'clock_uncertainty_ms': pkt_unc_ms,
+                    'timestamp_uncertainty_ms': pkt_unc_ms,
+                    'conf': conf_val, 'confidence': conf_val,
+                    'feature': feature,
+                    'world': None,
+                    'box': [x1, y1, x2, y2], 'bbox': [x1, y1, x2, y2],
+                    'frame_size': [width, height],
+                    'camera_health_state': 'online',
+                    'coverage_gap_active': False,
                 })
                 if save_preview:
                     cv2.rectangle(frame, (x1, y1), (x2, y2), (42, 215, 85), 2)
@@ -644,6 +679,7 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
         if result.detector_metrics is not None:
             state['detector_metrics'] = result.detector_metrics
         observations.extend(result.observations)
+        state['queue_delay_seconds'] = result.queue_delay_seconds
         state['processing_latency_seconds'] = result.processing_latency_seconds
         if result.processing_finished_monotonic is not None:
             state['processed_times'].append(result.processing_finished_monotonic)

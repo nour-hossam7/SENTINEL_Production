@@ -1,0 +1,22 @@
+# SENTINEL Production — Person 3 Backend, Database & Security Runtime Dependencies
+# Compatible with Python 3.11 / 3.12 and existing requirements.txt (Person 1 & Person 2).
+# Development and test packages live separately in requirements-test.txt.
+
+# Web framework & ASGI
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+pydantic>=2.9,<3
+pydantic-settings>=2.6,<3
+email-validator>=2.2,<3
+python-multipart>=0.0.12,<1
+
+# Database & Migrations (PostgreSQL primary)
+SQLAlchemy>=2.0.35,<3
+alembic>=1.14,<2
+psycopg[binary]>=3.2,<4
+
+# Security, JWT, Password Hashing & MFA
+PyJWT[crypto]>=2.9,<3
+argon2-cffi>=23.1,<26
+pyotp>=2.9,<3
+cryptography>=42.0,<55

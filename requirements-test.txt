@@ -1,0 +1,5 @@
+# SENTINEL Production — Development and Automated Testing Dependencies
+# Install alongside requirements.txt and requirements-backend.txt for running pytest.
+
+pytest>=8,<10
+httpx>=0.27,<1

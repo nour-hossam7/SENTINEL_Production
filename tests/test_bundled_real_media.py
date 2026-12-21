@@ -8,6 +8,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import pytest
+
 from citic_core import inspect_dataset, safe_video_info, read_gt, Settings, link_tracks
 
 DATA = Path(__file__).resolve().parents[1] / 'data' / 'CITIC'
@@ -16,6 +18,10 @@ CORE_BUNDLED_CAMERAS = {'HallWide', 'PC', 'PF'}
 KNOWN_CITIC_CAMERAS = {'HallSeg', 'HallWide', 'PC', 'PF', 'Showroom'}
 
 
+@pytest.mark.skipif(
+    not (DATA / 'capture1').is_dir() or not list((DATA / 'capture1').glob('*.mp4')),
+    reason='Local gitignored CITIC capture1/*.mp4 recordings are not staged in this checkout',
+)
 def test_three_real_capture1_videos_present():
     cat = inspect_dataset(DATA)
     cams = cat['captures']['capture1']['videos']
