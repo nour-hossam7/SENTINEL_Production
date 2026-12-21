@@ -40,11 +40,16 @@ class CameraRead(BaseModel):
 
 
 class CameraHealthRead(BaseModel):
-    """Preserves Person 1 CameraHealth contract and clock-sync honesty semantics."""
+    """Preserves Person 1 & Technical Plan CameraHealth contract and clock-sync honesty semantics."""
 
     camera_id: str
     status: str
+    state: str
     source: str
+    last_frame_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    gap_intervals: list[dict[str, Any]] = Field(default_factory=list)
+    tracker_epoch: Optional[int] = None
     bridge_snapshot_fresh: Optional[bool] = None
     bridge_snapshot_age_seconds: Optional[float] = None
     clock_sync_verified: bool = False

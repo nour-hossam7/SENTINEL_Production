@@ -35,13 +35,14 @@ MFA secrets are **never** exposed in `/auth/me`, `/users`, logs, or audit metada
 
 ## 5. Role-Based Access Control (RBAC)
 
-Server-side deny-by-default RBAC is enforced on every protected endpoint via `require_permissions(...)`.
+Server-side deny-by-default RBAC is enforced on every protected endpoint via `require_permissions(...)`. The role model satisfies the Technical Plan's four operational/governance roles (`Admin`, `Operator`, `Reviewer`, `Exporter`) while retaining `Viewer` as the least-privilege default for public self-registration:
 
 | Role | Granted Permissions | Restrictions |
 |---|---|---|
-| **Admin** | All 17 permissions (`users:*`, `roles:*`, `cameras:*`, `observations:*`, `tracks:read`, `events:*`, `evidence:*`, `audit:read`, `vms:read`, `system:manage`) | Cannot self-delete or self-deactivate |
-| **Operator** | `cameras:read`, `observations:read`, `observations:write`, `tracks:read`, `events:read`, `events:write`, `evidence:write`, `vms:read` | Cannot manage users/roles/cameras, review events, or view audit logs |
-| **Reviewer** | `cameras:read`, `tracks:read`, `events:read`, `events:review`, `evidence:read` | Cannot ingest events, manage users/roles/cameras, or view audit logs |
-| **Viewer** | `cameras:read`, `tracks:read`, `events:read` | Strictly read-only; cannot write observations/events, review events, view evidence, or view audit logs |
+| **Admin** | All 19 permissions (`users:*`, `roles:*`, `cameras:*`, `observations:*`, `tracks:read`, `events:*`, `events:export`, `evidence:*`, `evidence:export`, `audit:read`, `vms:read`, `system:manage`) | Cannot self-delete or self-deactivate |
+| **Operator** | `cameras:read`, `observations:read`, `observations:write`, `tracks:read`, `events:read`, `events:write`, `evidence:write`, `vms:read` | Cannot manage users/roles/cameras, review events, export events, or view audit logs |
+| **Reviewer** | `cameras:read`, `tracks:read`, `events:read`, `events:review`, `evidence:read` | Cannot ingest or export events, manage users/roles/cameras, or view audit logs |
+| **Exporter** | `cameras:read`, `tracks:read`, `events:read`, `events:export`, `evidence:read`, `evidence:export` | Audited metadata export only (`GET /api/v1/events/export`, excluding appearance features); cannot submit reviews or manage users/roles |
+| **Viewer** | `cameras:read`, `tracks:read`, `events:read` | Strictly read-only; cannot write, review, export, view evidence, or view audit logs |
 
-Self-registration (`POST /api/v1/auth/register`) assigns **only** the least-privilege `Viewer` role. Only `Admin` (`roles:write`) can create roles or change user role assignments.
+Self-registration (`POST /api/v1/auth/register`) assigns **only** the least-privilege `Viewer` role. Only `Admin` (`roles:write`) can create roles or change user role assignments. In `SENTINEL_ENV=production`, both weak/placeholder `SENTINEL_JWT_SECRET_KEY` values and `SENTINEL_VMS_ADAPTER=mock` are rejected at startup.

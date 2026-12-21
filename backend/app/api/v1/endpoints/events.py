@@ -1,19 +1,22 @@
 """Idempotent Event ingestion, listing, detail, and timeline endpoints."""
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.orm import Session
 
 from ....core.config import Settings
-from ....core.exceptions import NotFoundError
+from ....core.exceptions import DomainValidationError, NotFoundError
 from ....core.permissions import Permissions, get_app_settings, get_db_session, require_permissions
+from ....core.security import utcnow
 from ....models.auth import User
 from ....models.surveillance import EventRecord
 from ....repositories.surveillance import EventRepository, TrackingRepository
 from ....schemas.common import PaginatedResponse
 from ....schemas.surveillance import (
+    EventExportResponse,
     EventIngestRequest,
     EventIngestResponse,
     EventRead,
@@ -21,6 +24,7 @@ from ....schemas.surveillance import (
     EvidenceRead,
     ReviewRead,
 )
+from ....services.audit_service import AuditService
 from ....services.evidence_service import EvidenceService
 from ....services.ingestion_service import IngestionService
 from .tracks import to_track_segment_read
@@ -30,6 +34,7 @@ router = APIRouter(prefix="/events", tags=["Events"])
 
 def to_event_read(row: EventRecord) -> EventRead:
     return EventRead(
+        schema_version="1.0",
         id=row.id,
         event_id=row.event_id,
         event_type=row.event_type,
@@ -86,24 +91,92 @@ def ingest_event(
 
 @router.get("", response_model=PaginatedResponse[EventRead])
 def list_events(
+    site_id: Optional[str] = Query(default=None),
     camera_id: Optional[str] = Query(default=None),
     event_type: Optional[str] = Query(default=None),
     review_state: Optional[str] = Query(default=None),
     zone_id: Optional[str] = Query(default=None),
+    created_after: Optional[datetime] = Query(default=None),
+    created_before: Optional[datetime] = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     _actor: User = Depends(require_permissions(Permissions.EVENTS_READ)),
     db: Session = Depends(get_db_session),
 ) -> PaginatedResponse[EventRead]:
+    if created_after is not None and created_before is not None and created_after > created_before:
+        raise DomainValidationError("created_after must be earlier than or equal to created_before")
     rows, total = EventRepository(db).list_events(
+        site_id=site_id,
         camera_id=camera_id,
         event_type=event_type,
         review_state=review_state,
         zone_id=zone_id,
+        created_after=created_after,
+        created_before=created_before,
         limit=limit,
         offset=offset,
     )
     return PaginatedResponse(items=[to_event_read(r) for r in rows], total=total, limit=limit, offset=offset)
+
+
+@router.get("/export", response_model=EventExportResponse)
+def export_events(
+    site_id: Optional[str] = Query(default=None),
+    camera_id: Optional[str] = Query(default=None),
+    event_type: Optional[str] = Query(default=None),
+    review_state: Optional[str] = Query(default=None),
+    zone_id: Optional[str] = Query(default=None),
+    created_after: Optional[datetime] = Query(default=None),
+    created_before: Optional[datetime] = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=500),
+    actor: User = Depends(require_permissions(Permissions.EVENTS_EXPORT)),
+    db: Session = Depends(get_db_session),
+) -> EventExportResponse:
+    """Export authorized event metadata (audited; never includes appearance features or raw paths)."""
+    if created_after is not None and created_before is not None and created_after > created_before:
+        raise DomainValidationError("created_after must be earlier than or equal to created_before")
+    rows, _total = EventRepository(db).list_events(
+        site_id=site_id,
+        camera_id=camera_id,
+        event_type=event_type,
+        review_state=review_state,
+        zone_id=zone_id,
+        created_after=created_after,
+        created_before=created_before,
+        limit=limit,
+        offset=0,
+    )
+    filters = {
+        k: v
+        for k, v in {
+            "site_id": site_id,
+            "camera_id": camera_id,
+            "event_type": event_type,
+            "review_state": review_state,
+            "zone_id": zone_id,
+            "created_after": created_after.isoformat() if created_after else None,
+            "created_before": created_before.isoformat() if created_before else None,
+            "limit": limit,
+        }.items()
+        if v is not None
+    }
+    AuditService(db).record(
+        action="event.export",
+        resource_type="event",
+        resource_id=site_id or "all",
+        result="success",
+        actor=actor,
+        metadata={"exported_count": len(rows), "filters": filters},
+        commit=True,
+    )
+    return EventExportResponse(
+        schema_version="1.0",
+        exported_at=utcnow(),
+        exported_by=actor.username,
+        count=len(rows),
+        filters=filters,
+        events=[to_event_read(r) for r in rows],
+    )
 
 
 @router.get("/{event_identifier}", response_model=EventRead)

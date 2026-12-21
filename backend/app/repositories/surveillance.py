@@ -158,15 +158,21 @@ class EventRepository:
     def list_events(
         self,
         *,
+        site_id: Optional[str] = None,
         camera_id: Optional[str] = None,
         event_type: Optional[str] = None,
         review_state: Optional[str] = None,
         zone_id: Optional[str] = None,
+        created_after=None,
+        created_before=None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[EventRecord], int]:
         base = select(EventRecord)
         count_q = select(func.count(EventRecord.id))
+        if site_id:
+            base = base.where(EventRecord.site_id == site_id)
+            count_q = count_q.where(EventRecord.site_id == site_id)
         if camera_id:
             base = base.where(EventRecord.camera_id == camera_id)
             count_q = count_q.where(EventRecord.camera_id == camera_id)
@@ -179,6 +185,12 @@ class EventRepository:
         if zone_id:
             base = base.where(EventRecord.zone_id == zone_id)
             count_q = count_q.where(EventRecord.zone_id == zone_id)
+        if created_after is not None:
+            base = base.where(EventRecord.created_at >= created_after)
+            count_q = count_q.where(EventRecord.created_at >= created_after)
+        if created_before is not None:
+            base = base.where(EventRecord.created_at <= created_before)
+            count_q = count_q.where(EventRecord.created_at <= created_before)
         total = int(self.db.execute(count_q).scalar_one())
         items = list(
             self.db.execute(base.order_by(EventRecord.created_at.desc(), EventRecord.id.desc()).limit(limit).offset(offset))

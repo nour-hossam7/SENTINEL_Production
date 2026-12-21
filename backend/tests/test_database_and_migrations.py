@@ -1,7 +1,6 @@
 """Database schema, constraints, rollback, Alembic migration, and PostgreSQL DDL tests."""
 from __future__ import annotations
 
-import io
 from pathlib import Path
 
 from alembic import command

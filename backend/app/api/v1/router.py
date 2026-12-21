@@ -11,6 +11,7 @@ from .endpoints import (
     evidence,
     health,
     observations,
+    outbox,
     reviews,
     roles,
     tracks,
@@ -29,3 +30,4 @@ api_v1_router.include_router(events.router)
 api_v1_router.include_router(reviews.router)
 api_v1_router.include_router(evidence.router)
 api_v1_router.include_router(audit.router)
+api_v1_router.include_router(outbox.router)

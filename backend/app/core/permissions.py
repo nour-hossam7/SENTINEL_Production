@@ -35,8 +35,10 @@ class Permissions:
     EVENTS_READ = "events:read"
     EVENTS_WRITE = "events:write"
     EVENTS_REVIEW = "events:review"
+    EVENTS_EXPORT = "events:export"
     EVIDENCE_READ = "evidence:read"
     EVIDENCE_WRITE = "evidence:write"
+    EVIDENCE_EXPORT = "evidence:export"
     AUDIT_READ = "audit:read"
     VMS_READ = "vms:read"
     SYSTEM_MANAGE = "system:manage"
@@ -55,8 +57,10 @@ ALL_PERMISSIONS: dict[str, str] = {
     Permissions.EVENTS_READ: "View surveillance events and event timelines",
     Permissions.EVENTS_WRITE: "Ingest events from Person 2 rule engine adapters",
     Permissions.EVENTS_REVIEW: "Submit human review decisions (confirm, reject, uncertain)",
+    Permissions.EVENTS_EXPORT: "Export authorized event metadata packages (excluding appearance features)",
     Permissions.EVIDENCE_READ: "Access authorized evidence metadata",
     Permissions.EVIDENCE_WRITE: "Register evidence metadata records",
+    Permissions.EVIDENCE_EXPORT: "Export authorized evidence reference packages",
     Permissions.AUDIT_READ: "Read append-only security and administrative audit logs",
     Permissions.VMS_READ: "Query VMS adapter connection status and metadata",
     Permissions.SYSTEM_MANAGE: "Manage system-level configuration and outbox workers",
@@ -65,7 +69,7 @@ ALL_PERMISSIONS: dict[str, str] = {
 
 DEFAULT_ROLE_PERMISSIONS: dict[str, tuple[str, list[str]]] = {
     "Admin": (
-        "Full system administration, user/role management, cameras, events, evidence, and audit logs",
+        "Full system administration, user/role management, cameras, events, evidence, exports, and audit logs",
         sorted(ALL_PERMISSIONS.keys()),
     ),
     "Operator": (
@@ -89,6 +93,17 @@ DEFAULT_ROLE_PERMISSIONS: dict[str, tuple[str, list[str]]] = {
             Permissions.EVENTS_READ,
             Permissions.EVENTS_REVIEW,
             Permissions.EVIDENCE_READ,
+        ],
+    ),
+    "Exporter": (
+        "Export authorized event and evidence metadata packages (Technical Plan governance role; read-only review)",
+        [
+            Permissions.CAMERAS_READ,
+            Permissions.TRACKS_READ,
+            Permissions.EVENTS_READ,
+            Permissions.EVENTS_EXPORT,
+            Permissions.EVIDENCE_READ,
+            Permissions.EVIDENCE_EXPORT,
         ],
     ),
     "Viewer": (

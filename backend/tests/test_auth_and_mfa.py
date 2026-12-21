@@ -8,7 +8,6 @@ import pyotp
 
 from backend.app.core.config import Settings
 from backend.app.core.security import create_access_token, hash_password, verify_password
-from backend.app.models.auth import User
 from backend.app.services.auth_service import AuthService
 from backend.app.services.sso_service import OIDCProviderAdapter
 

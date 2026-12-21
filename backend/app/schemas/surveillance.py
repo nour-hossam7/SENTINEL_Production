@@ -150,6 +150,7 @@ class EventIngestRequest(BaseModel):
 
 
 class EventRead(BaseModel):
+    schema_version: str = "1.0"
     id: int
     event_id: str
     event_type: str
@@ -233,3 +234,29 @@ class BridgeSyncResponse(BaseModel):
     events_created: int
     events_replayed: int
     bridge_status_fresh: Optional[bool] = None
+
+
+class EventExportResponse(BaseModel):
+    schema_version: str = "1.0"
+    exported_at: datetime
+    exported_by: str
+    count: int
+    filters: dict[str, Any]
+    events: list[EventRead]
+
+
+class OutboxEventRead(BaseModel):
+    id: int
+    idempotency_key: str
+    aggregate_type: str
+    aggregate_id: str
+    event_type: str
+    status: str
+    attempts: int
+    max_attempts: int
+    next_attempt_at: datetime
+    last_error: Optional[str] = None
+    correlation_id: str
+    delivered_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime

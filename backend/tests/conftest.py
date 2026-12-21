@@ -74,6 +74,7 @@ def backend_env(tmp_path: Path):
             ("admin_user", "admin@sentinel.local", "AdminPass123!", "Admin"),
             ("operator_user", "operator@sentinel.local", "OperatorPass123!", "Operator"),
             ("reviewer_user", "reviewer@sentinel.local", "ReviewerPass123!", "Reviewer"),
+            ("exporter_user", "exporter@sentinel.local", "ExporterPass123!", "Exporter"),
             ("viewer_user", "viewer@sentinel.local", "ViewerPass123!", "Viewer"),
         ]
         for username, email, pwd, role_name in seeded_users:

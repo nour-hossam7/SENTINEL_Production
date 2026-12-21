@@ -142,10 +142,19 @@ class CameraService:
 
         camera_id = cam.camera_id if cam is not None else identifier
         if bridge_cam is not None:
+            cam_status = str(bridge_cam.get("status") or (cam.status if cam else "unknown"))
+            cam_state = str(bridge_cam.get("state") or cam_status)
+            gap_intervals = list(bridge_cam.get("gap_intervals") or bridge_cam.get("coverage_gaps") or [])
+            tracker_epoch = bridge_cam.get("tracker_epoch", bridge_cam.get("stream_epoch", bridge_cam.get("epoch")))
             return {
                 "camera_id": camera_id,
-                "status": str(bridge_cam.get("status") or (cam.status if cam else "unknown")),
+                "status": cam_status,
+                "state": cam_state,
                 "source": "bridge_status.json",
+                "last_frame_at": bridge_cam.get("last_frame_at"),
+                "updated_at": bridge_cam.get("updated_at") or (freshness.get("updated_at") if freshness else None),
+                "gap_intervals": gap_intervals,
+                "tracker_epoch": int(tracker_epoch) if tracker_epoch is not None else None,
                 "bridge_snapshot_fresh": (not freshness["stale"]) if freshness else None,
                 "bridge_snapshot_age_seconds": freshness.get("age_seconds") if freshness else None,
                 "clock_sync_verified": bool(bridge_cam.get("clock_sync_verified", False)),
@@ -158,10 +167,17 @@ class CameraService:
 
         assert cam is not None
         snap = dict(cam.health_snapshot or {})
+        gap_intervals = list(snap.get("gap_intervals") or snap.get("coverage_gaps") or [])
+        tracker_epoch = snap.get("tracker_epoch", snap.get("stream_epoch", snap.get("epoch")))
         return {
             "camera_id": cam.camera_id,
             "status": cam.status,
+            "state": str(snap.get("state") or cam.status),
             "source": "database_registry",
+            "last_frame_at": snap.get("last_frame_at"),
+            "updated_at": snap.get("updated_at") or (cam.updated_at.isoformat() if cam.updated_at else None),
+            "gap_intervals": gap_intervals,
+            "tracker_epoch": int(tracker_epoch) if tracker_epoch is not None else None,
             "bridge_snapshot_fresh": (not freshness["stale"]) if freshness else None,
             "bridge_snapshot_age_seconds": freshness.get("age_seconds") if freshness else None,
             "clock_sync_verified": bool(cam.clock_sync_verified),

@@ -164,6 +164,21 @@ class EvidenceService:
             self.db.commit()
         return row
 
+    @staticmethod
+    def _is_expired(expires_at: Optional[str]) -> bool:
+        if not expires_at:
+            return False
+        from datetime import datetime, timezone
+
+        try:
+            raw = str(expires_at).strip().replace("Z", "+00:00")
+            dt = datetime.fromisoformat(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt <= datetime.now(timezone.utc)
+        except ValueError:
+            return False
+
     def to_safe_response(self, row: EvidenceRecord) -> dict[str, Any]:
         """Serialize EvidenceRecord without leaking filesystem paths or fabricating URLs."""
         backing_exists = False
@@ -173,16 +188,16 @@ class EvidenceService:
             except DomainValidationError:
                 backing_exists = False
 
-        if row.status == "unavailable" or not row.storage_key:
-            effective_status = "unavailable" if row.status != "expired" else "expired"
-            available = False
-            playback_ref = None
-            reason = "no_recording_available"
-        elif row.status == "expired":
+        if row.status == "expired" or self._is_expired(row.expires_at):
             effective_status = "expired"
             available = False
             playback_ref = None
             reason = "evidence_expired"
+        elif row.status == "unavailable" or not row.storage_key:
+            effective_status = "unavailable"
+            available = False
+            playback_ref = None
+            reason = "no_recording_available"
         elif row.status == "pending":
             effective_status = "pending"
             available = False

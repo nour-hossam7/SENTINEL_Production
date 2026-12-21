@@ -112,6 +112,11 @@ class Settings(BaseSettings):
             if not key or is_placeholder:
                 # Ephemeral process-local secret for dev/test when env var is unset.
                 object.__setattr__(self, "jwt_secret_key", secrets.token_urlsafe(48))
+
+        if self.env == "production" and str(self.vms_adapter or "").strip().lower() == "mock":
+            raise ValueError(
+                "SENTINEL_VMS_ADAPTER='mock' is prohibited in production; configure a verified vendor adapter"
+            )
         return self
 
     @property

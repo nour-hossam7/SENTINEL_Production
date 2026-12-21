@@ -81,8 +81,25 @@ class OutboxRepository:
         )
         return list(self.db.execute(stmt).scalars().all())
 
+    def get_by_id(self, outbox_id: int) -> Optional[OutboxEvent]:
+        return self.db.execute(select(OutboxEvent).where(OutboxEvent.id == outbox_id)).scalar_one_or_none()
+
     def list_events(self, *, status: Optional[str] = None, limit: int = 50, offset: int = 0) -> list[OutboxEvent]:
         stmt = select(OutboxEvent)
         if status:
             stmt = stmt.where(OutboxEvent.status == status)
         return list(self.db.execute(stmt.order_by(OutboxEvent.id.desc()).limit(limit).offset(offset)).scalars().all())
+
+    def list_paginated(
+        self,
+        *,
+        status: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[OutboxEvent], int]:
+        count_q = select(func.count(OutboxEvent.id))
+        if status:
+            count_q = count_q.where(OutboxEvent.status == status)
+        total = int(self.db.execute(count_q).scalar_one())
+        items = self.list_events(status=status, limit=limit, offset=offset)
+        return items, total

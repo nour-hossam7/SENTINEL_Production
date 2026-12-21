@@ -34,6 +34,14 @@ credentials/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+live_output/
+backups/
+
+# Database dumps and local runtime SQLite artifacts
+*.dump
+*.dump.sha256
+*.sqlite3
+*.db
 
 # Generated model and experiment outputs
 runs/

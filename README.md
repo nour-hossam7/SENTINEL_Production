@@ -211,20 +211,36 @@ See [Person 1 validation](docs/PERSON_1_VALIDATION_REPORT.md), [Person 2 evaluat
   - Repeated detector failures can age tracks out. A failed frame cannot be reconstructed by the empty-update recovery policy.
   - There is no privacy/security certification or Person 4 Frontend/RAG/LLM subsystem yet.
 
-## 21b. Backend API, Database & Security (Person 3)
+## 21b. Project Status by Subsystem & Person 3 Backend Quickstart
 
-The modular FastAPI backend lives in `backend/` with separate dependencies in `requirements-backend.txt` and environment template `.env.example`:
+| Subsystem | Scope | Current Status | Starting Documentation |
+|---|---|---|---|
+| **Person 1** | Computer Vision & Video Processing | Software complete & tested (real-media/GPU/RTSP validation deferred) | [Person 1 Validation Report](docs/PERSON_1_VALIDATION_REPORT.md) |
+| **Person 2** | Multi-Camera Tracking & Event Intelligence | Software complete & tested (real-site pilot calibration deferred) | [Person 2 Evaluation Report](docs/PERSON_2_EVALUATION_REPORT.md) |
+| **Person 3** | Backend, Database, VMS Abstraction & Security | Software/API complete & tested (`29/29` backend tests; live PG/OIDC/VMS deferred) | [Person 3 Final Report](docs/PERSON_3_FINAL_REPORT.md) |
+| **Person 4** | Frontend, Dashboard, RAG & AI Assistant | **Not Started** (handover ready) | **[Person 4 Backend Handover](docs/handover/PERSON_4_BACKEND_HANDOVER.md)** |
+
+### Separated Dependency Paths (Python 3.12 Verified)
+
+1. **Core CV / Person 1 & Person 2:** `pip install -r requirements.txt` (after installing platform CPU/CUDA PyTorch)
+2. **Backend / Person 3 Runtime:** `pip install -r requirements-backend.txt`
+3. **Automated Tests & QA:** `pip install -r requirements-test.txt`
+
+### Running the Person 3 Backend Locally
 
 ```bash
-.venv/bin/pip install -r requirements-backend.txt
-cp .env.example .env  # set SENTINEL_DATABASE_URL and a strong SENTINEL_JWT_SECRET_KEY
+.venv/bin/pip install -r requirements-backend.txt -r requirements-test.txt
+cp .env.example .env  # set SENTINEL_DATABASE_URL (PostgreSQL or local dev SQLite) & SENTINEL_JWT_SECRET_KEY
 .venv/bin/alembic -c backend/alembic.ini upgrade head
+.venv/bin/python -m backend.app.db.bootstrap_dev
 .venv/bin/uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 # Optional isolated outbox worker:
 .venv/bin/python -m backend.app.workers.outbox_worker
 ```
 
-See [Person 3 Backend Implementation](docs/PERSON_3_BACKEND_IMPLEMENTATION.md), [Backend Architecture](docs/architecture/backend_architecture.md), [Database Schema](docs/database/schema.md), [Authentication & Authorization](docs/security/authentication_and_authorization.md), [VMS Integration](docs/integrations/vms_integration.md), [Backup & Recovery](docs/operations/backup_and_recovery.md), and [Person 3 Final Report](docs/PERSON_3_FINAL_REPORT.md).
+- **Full Documentation Index:** [docs/README.md](docs/README.md)
+- **Person 4 Start Here:** [Person 4 Backend Handover](docs/handover/PERSON_4_BACKEND_HANDOVER.md), [API Integration Examples](docs/handover/API_INTEGRATION_EXAMPLES.md), and [Database Integration Guide](docs/handover/DATABASE_INTEGRATION_GUIDE.md)
+- **Audits & Release Manifest:** [Release Readiness](docs/RELEASE_READINESS.md), [Repository Cleanup Report](docs/audit/REPOSITORY_CLEANUP_REPORT.md), [Requirements Traceability Matrix](docs/audit/REQUIREMENTS_TRACEABILITY_MATRIX.md), and [Final Validation Report](docs/audit/FINAL_VALIDATION_REPORT.md)
 
 ## 22. Development Guidelines
 
