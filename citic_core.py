@@ -9,6 +9,13 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Callable, Optional
 from site_security import load_site, transitions_for, room_events, predict_next_cameras
+from multi_camera_intelligence import (
+    AggregateOccupancyRule,
+    AssociationConfig,
+    RuleEngine,
+    ZoneDwellRule,
+    associate_track_segments,
+)
 import csv
 import json
 import math
@@ -690,98 +697,52 @@ def _allowed(a,b,edges):
     return [a,b] in edges or (a,b) in edges
 
 
-def link_tracks(tracklets:list[dict],cfg:Settings) -> tuple[dict,list[dict]]:
+def link_tracks(
+    tracklets: list[dict],
+    cfg: Settings,
+    *,
+    coverage_gaps: Optional[list[dict]] = None,
+    camera_clock_uncertainty_ms: Optional[dict[str, float]] = None,
+) -> tuple[dict, list[dict]]:
     """Conservative time/appearance/topology matching, no identity authentication.
 
-    A camera pair is NON-overlapping by default, so concurrent appearances do not
-    establish a handoff. Ambiguity uses a frozen snapshot (no mutation bias).
-    Association scores are heuristics, never calibrated probabilities.
+    Delegates to Person 2's `multi_camera_intelligence.associate_track_segments`,
+    preserving v1 compatibility while adding clock-uncertainty tolerance,
+    coverage-gap awareness, explicit `confirmed`/`rejected`/`uncertain` outcomes,
+    and clip evidence references.
     """
-    site=load_site(cfg.site_config_path) if cfg.site_config_path else None
-    rules=transitions_for(site)
-    explicit_edges = ([list(k) for k in rules] if site is not None else
-                      cfg.allowed_edges if cfg.allowed_edges is not None else None)
-    allowed_overlap={tuple(p) for p in (cfg.allow_cross_camera_overlap or [])}
-    allowed_overlap.update((a,b) for (a,b),r in rules.items() if r.overlapping_views)
-    candidates=[]
-    for a in tracklets:
-        for b in tracklets:
-            if a['key']==b['key'] or a['camera']==b['camera'] or b['start']<a['start']:
-                continue
-            if not _allowed(a['camera'],b['camera'],explicit_edges):continue
-            pair=(a['camera'],b['camera'])
-            overlap=max(0.,min(a['end'],b['end'])-max(a['start'],b['start']))
-            gap=max(0.,b['start']-a['end'])
-            if overlap>0 and pair not in allowed_overlap:
-                continue
-            rule=rules.get(pair)
-            if rule:
-                if overlap==0 and not (rule.min_seconds<=gap<=rule.max_seconds):continue
-            elif gap>cfg.max_gap_sec:continue
-            appearance=feature_similarity(a.get('end_feature'),b.get('start_feature'),
-                                           'hsv' if cfg.appearance_backend=='hsv' else 'onnx')
-            if appearance is None:continue
-            temporal=math.exp(-gap/max(cfg.max_gap_sec,0.001))
-            world_distance=None
-            if a.get('end_world') is not None and b.get('start_world') is not None:
-                world_distance=math.dist(a['end_world'],b['start_world'])
-                if cfg.max_world_speed is not None and gap>0 and world_distance>cfg.max_world_speed*gap:
-                    continue
-            score=0.82*appearance+0.18*temporal
-            eligible=appearance>=cfg.match_appearance_min and score>=cfg.match_score_min
-            candidates.append({'source':a['key'],'target':b['key'],'camera_from':a['camera'],
-                'camera_to':b['camera'],'appearance':round(appearance,4),'time_score':round(temporal,4),
-                'gap_seconds':round(gap,2),'overlap_seconds':round(overlap,2),
-                'world_distance':None if world_distance is None else round(world_distance,2),
-                'score':round(float(score),4),'eligible':eligible,
-                'status':'candidate' if eligible else 'low_score',
-                'topology_verified':bool(rule), 'identity_verified':False})
-    # Compute rivals WITHOUT mutating candidates before all ambiguity checks finish.
-    eligible_snapshot=[row for row in candidates if row['eligible']]
-    ambiguous=set()
-    for row in eligible_snapshot:
-        for other in eligible_snapshot:
-            if other is row:continue
-            rival = (row['source']==other['source'] or row['target']==other['target'])
-            if rival and abs(row['score']-other['score'])<=cfg.ambiguity_margin:
-                ambiguous.add(id(row));break
-    for row in candidates:
-        if id(row) in ambiguous:
-            row['eligible']=False;row['status']='ambiguous'
-
-    parent={t['key']:t['key'] for t in tracklets}
-    groups={t['key']:[t] for t in tracklets}
-    outgoing=set(); incoming=set()
-    def find(x):
-        while parent[x]!=x:
-            parent[x]=parent[parent[x]];x=parent[x]
-        return x
-    def conflicts(ga,gb):
-        for a in ga:
-            for b in gb:
-                overlap=max(0.,min(a['end'],b['end'])-max(a['start'],b['start']))
-                if overlap>0 and (a['camera']==b['camera'] or
-                     ((a['camera'],b['camera']) not in allowed_overlap and
-                      (b['camera'],a['camera']) not in allowed_overlap)):
-                    return True
-        return False
-    for row in sorted(candidates,key=lambda x:(-x['score'],x['source'],x['target'])):
-        if not row['eligible']:continue
-        if row['source'] in outgoing or row['target'] in incoming:
-            row['status']='rejected_one_to_one';continue
-        ra=find(row['source']);rb=find(row['target'])
-        if ra==rb:
-            row['status']='rejected_cycle';continue
-        if conflicts(groups[ra],groups[rb]):
-            row['status']='rejected_temporal_conflict';continue
-        parent[rb]=ra;groups[ra].extend(groups.pop(rb))
-        outgoing.add(row['source']);incoming.add(row['target'])
-        row['status']='linked'
-    roots=sorted({find(x) for x in parent},key=lambda k:(min(t['start'] for t in groups[k]),k))
-    mapping={}
-    for i,root in enumerate(roots,1):
-        for t in groups[root]:mapping[t['key']]=f'G-{i:04d}'
-    return mapping,sorted(candidates,key=lambda r:(-r['score'],r['source'],r['target']))
+    site = load_site(cfg.site_config_path) if cfg.site_config_path else None
+    rules = transitions_for(site)
+    transition_rules = {
+        pair: {
+            "min_seconds": rule.min_seconds,
+            "max_seconds": rule.max_seconds,
+            "overlapping_views": rule.overlapping_views,
+        }
+        for pair, rule in rules.items()
+    } if rules else None
+    assoc_cfg = AssociationConfig(
+        mode="full",
+        appearance_mode="hsv" if cfg.appearance_backend == "hsv" else "onnx",
+        confirm_appearance_min=cfg.match_appearance_min,
+        confirm_score_min=cfg.match_score_min,
+        uncertain_score_min=round(max(0.35, cfg.match_score_min - 0.15), 3),
+        ambiguity_margin=cfg.ambiguity_margin,
+        max_gap_sec=cfg.max_gap_sec,
+        max_world_speed=cfg.max_world_speed,
+        allowed_edges=cfg.allowed_edges,
+        allow_cross_camera_overlap=cfg.allow_cross_camera_overlap,
+        transition_rules=transition_rules,
+    )
+    result = associate_track_segments(
+        tracklets,
+        assoc_cfg,
+        coverage_gaps=coverage_gaps,
+        camera_clock_uncertainty_ms=camera_clock_uncertainty_ms,
+    )
+    # Preserve v1 behavior: physically impossible speed pairs are excluded from candidate rows.
+    candidates = [c for c in result["candidates"] if c.get("status") != "rejected_world_speed"]
+    return result["mapping"], candidates
 
 
 def _write_csv(path,rows,fields):
@@ -948,12 +909,52 @@ def run_analysis(dataset_root: str | Path, capture: str, cameras: list[str], cfg
     for event in events:
         event['global_id']=mapping.get(event['track'],'unmatched') if event['track'] else ''
         event['review_status']='pending'
+    # Person 2 versioned RuleEngine timeline export (additive alongside v1 events.json).
+    cam_resolutions = {
+        stat['camera']: (safe_video_info(stat['source'])['width'], safe_video_info(stat['source'])['height'])
+        for stat in camera_stats
+    }
+    p2_zone_rules = [
+        ZoneDwellRule(
+            rule_id=f"zone_dwell_{idx + 1}",
+            zone_id=str(z.get('name', f'zone_{idx + 1}')),
+            camera_id=str(z['camera']),
+            xyxy=tuple(float(v) for v in z['xyxy']),
+            dwell_seconds=float(z.get('dwell_sec', cfg.zone_dwell_sec)),
+            cooldown_seconds=cfg.crowd_cooldown_sec,
+            min_confidence=cfg.conf,
+        )
+        for idx, z in enumerate(zones)
+        if z.get('camera') in cameras
+    ]
+    p2_occ_rules = [
+        AggregateOccupancyRule(
+            rule_id=f"aggregate_occupancy_{cam}",
+            camera_id=cam,
+            threshold=max(1, int(cfg.crowd_threshold)),
+            cooldown_seconds=cfg.crowd_cooldown_sec,
+            min_confidence=cfg.conf,
+        )
+        for cam in cameras
+    ]
+    rule_engine_output = RuleEngine(
+        site_id=capture,
+        zone_rules=p2_zone_rules,
+        occupancy_rules=p2_occ_rules,
+        camera_resolutions=cam_resolutions,
+        recording_locators={cam: f"videos/{cam}.mp4" for cam in cameras},
+    ).evaluate(observations)
     summary={'schema_version':2,'product_version':'1.0','capture':capture,'dataset_root':catalog['root'],
         'cameras':cameras,'settings':asdict(cfg),'camera_stats':camera_stats,
         'statistics':{'observations':len(saved_obs),'tracklets':len(tracks),
           'global_tracks':len(set(mapping.values())),'candidate_pairs':len(candidates),
           'linked_pairs':sum(c['status'] in ('linked','linked_existing') for c in candidates),
-          'events':len(events),'topology_predictions':len(predictions)},
+          'confirmed_candidates':sum(c.get('outcome')=='confirmed' for c in candidates),
+          'uncertain_candidates':sum(c.get('outcome')=='uncertain' for c in candidates),
+          'rejected_candidates':sum(c.get('outcome')=='rejected' for c in candidates),
+          'events':len(events),'rule_events':rule_engine_output['summary']['total_events'],
+          'topology_predictions':len(predictions)},
+        'rule_engine_summary': rule_engine_output['summary'],
         'appearance_backend':{'hsv':'HSV torso clothing histogram', 'onnx':'ONNX pretrained person Re-ID embeddings (user supplied)','resnet18':'ImageNet ResNet18 pretrained appearance embeddings (NOT person-ReID trained)'}[cfg.appearance_backend],
         'limitations':[{'hsv':'Appearance matching is HSV clothing histogram, NOT a trained person Re-ID model.', 'onnx':'Appearance matching uses user-supplied pretrained ONNX person embeddings; preprocessing must be verified.', 'resnet18':'Appearance matching uses ImageNet ResNet18 embeddings, NOT a specialized person Re-ID model.'}[cfg.appearance_backend],
                        'Link scores are heuristic, not calibrated probabilities or accuracy.',
@@ -968,6 +969,7 @@ def run_analysis(dataset_root: str | Path, capture: str, cameras: list[str], cfg
     (run_dir/'tracklets.json').write_text(_json(saved_tracks),encoding='utf-8')
     (run_dir/'candidates.json').write_text(_json(candidates),encoding='utf-8')
     (run_dir/'events.json').write_text(_json(events),encoding='utf-8')
+    (run_dir/'rule_events.json').write_text(_json(rule_engine_output['events']),encoding='utf-8')
     (run_dir/'predictions.json').write_text(_json(predictions),encoding='utf-8')
     _write_csv(run_dir/'observations.csv',saved_obs,
                ['camera','local_id','key','frame','time','box','conf','world','global_id','thumbnail'])
@@ -975,7 +977,8 @@ def run_analysis(dataset_root: str | Path, capture: str, cameras: list[str], cfg
                ['key','camera','local_id','start','end','samples','mean_conf','start_world','end_world','start_frame','end_frame','global_id','thumbnail'])
     _write_csv(run_dir/'candidates.csv',candidates,
                ['source','target','camera_from','camera_to','appearance','time_score','gap_seconds',
-                'overlap_seconds','world_distance','score','eligible','status','topology_verified','identity_verified'])
+                'overlap_seconds','clock_uncertainty_ms','coverage_gap_overlapping','world_distance',
+                'score','eligible','outcome','status','topology_verified','identity_verified'])
     _write_csv(run_dir/'predictions.csv',predictions,
                ['global_id','last_camera','possible_next_camera','earliest_time','latest_time','type','note'])
     _write_csv(run_dir/'events.csv',events,

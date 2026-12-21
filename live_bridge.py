@@ -19,6 +19,7 @@ from typing import Callable
 import cv2
 
 from citic_core import Settings, YoloTracker, ReIDOnnx, ResNet18Features, hsv_feature, summarize_tracklets, link_tracks
+from multi_camera_intelligence import AggregateOccupancyRule, RuleEngine, ZoneDwellRule
 from site_security import load_site, room_events, predict_next_cameras
 from video_processing import CameraManager, DEFAULT_HEALTH_TTL_SECONDS
 from video_processing.capture import (
@@ -298,6 +299,8 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
     last_analytics = {
         'tracklets': 0, 'linked_pairs': 0, 'recent_events': [],
         'possible_next_cameras': [], 'observation_segments': [],
+        'candidate_outcomes': {'confirmed': 0, 'uncertain': 0, 'rejected': 0},
+        'rule_events': [],
     }
     worker_shutdown = None
     processing_worker_shutdown = None
@@ -351,43 +354,6 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
 
     def publish_status(include_analytics=True):
         nonlocal last_analytics
-        if include_analytics and observations:
-            tracks = summarize_tracklets([dict(o) for o in observations], cfg.min_track_samples, cfg.max_track_idle_sec)
-            mapping, candidates = link_tracks(tracks, cfg)
-            for track in tracks:
-                track['global_id'] = mapping.get(track['key'], 'unmatched')
-            events = room_events(tracks, candidates, site)
-            predictions = predict_next_cameras(tracks, site)
-            for event in events:
-                key = f"{run_id}:{event['type']}:{event['track']}:{event['room_from']}:{event['room_to']}"
-                if key not in emitted:
-                    db.execute('INSERT OR IGNORE INTO event_log VALUES (?,?,?,?,?)',
-                               (key, event['type'], event['time'], event['camera'], json.dumps(event, ensure_ascii=False)))
-                    emitted.add(key)
-            db.commit()
-            observation_segments = []
-            for track in tracks:
-                epoch_token = 1
-                parts = str(track['key']).split(':')
-                if len(parts) >= 2 and parts[1].startswith('E') and parts[1][1:].isdigit():
-                    epoch_token = int(parts[1][1:])
-                cam_gaps = [g for g in coverage_gaps if g.get('camera_id') == track['camera']]
-                observation_segments.append({
-                    'segment_id': track['key'],
-                    'camera_id': track['camera'],
-                    'tracker_epoch': epoch_token,
-                    'start_at': _utc_iso(track['start']),
-                    'end_at': _utc_iso(track['end']),
-                    'coverage_state': 'partial' if cam_gaps else 'complete',
-                    'model_version': Path(cfg.model).name,
-                })
-            last_analytics = {
-                'tracklets': len(tracks),
-                'linked_pairs': sum(candidate['status'] == 'linked' for candidate in candidates),
-                'recent_events': events[-50:],
-                'possible_next_cameras': predictions[-100:],
-                'observation_segments': observation_segments[-200:],
-            }
         all_gaps = list(coverage_gaps)
         gap_keys = {(g.get('camera_id'), g.get('type'), g.get('start_timestamp')) for g in all_gaps}
         camera_health = health_snapshot()
@@ -406,6 +372,89 @@ def run_bridge(config_path, max_frames: int = 0, tracker_factory: Callable | Non
                 if key not in gap_keys:
                     all_gaps.append(gap)
                     gap_keys.add(key)
+
+        if include_analytics and observations:
+            cam_unc_map = {
+                cam: metrics.get('clock_uncertainty_ms')
+                for cam, metrics in camera_health.items()
+                if metrics.get('clock_uncertainty_ms') is not None
+            }
+            tracks = summarize_tracklets([dict(o) for o in observations], cfg.min_track_samples, cfg.max_track_idle_sec)
+            mapping, candidates = link_tracks(
+                tracks,
+                cfg,
+                coverage_gaps=all_gaps,
+                camera_clock_uncertainty_ms=cam_unc_map or None,
+            )
+            for track in tracks:
+                track['global_id'] = mapping.get(track['key'], 'unmatched')
+            events = room_events(tracks, candidates, site)
+            predictions = predict_next_cameras(tracks, site)
+            for event in events:
+                key = f"{run_id}:{event['type']}:{event['track']}:{event['room_from']}:{event['room_to']}"
+                if key not in emitted:
+                    db.execute('INSERT OR IGNORE INTO event_log VALUES (?,?,?,?,?)',
+                               (key, event['type'], event['time'], event['camera'], json.dumps(event, ensure_ascii=False)))
+                    emitted.add(key)
+            db.commit()
+            live_zone_rules = [
+                ZoneDwellRule(
+                    rule_id=f"live_zone_{idx + 1}",
+                    zone_id=str(z.get('name', f'zone_{idx + 1}')),
+                    camera_id=str(z['camera']),
+                    xyxy=tuple(float(v) for v in z['xyxy']),
+                    dwell_seconds=float(z.get('dwell_sec', cfg.zone_dwell_sec)),
+                    cooldown_seconds=cfg.crowd_cooldown_sec,
+                    min_confidence=cfg.conf,
+                )
+                for idx, z in enumerate(cfg.zones or [])
+                if z.get('camera') in streams
+            ]
+            live_occ_rules = [
+                AggregateOccupancyRule(
+                    rule_id=f"live_occupancy_{cam}",
+                    camera_id=cam,
+                    threshold=max(1, int(cfg.crowd_threshold)),
+                    cooldown_seconds=cfg.crowd_cooldown_sec,
+                    min_confidence=cfg.conf,
+                )
+                for cam in streams
+            ]
+            live_rule_out = RuleEngine(
+                site_id=run_id,
+                zone_rules=live_zone_rules,
+                occupancy_rules=live_occ_rules,
+                camera_clock_uncertainty_ms=cam_unc_map,
+            ).evaluate(observations, coverage_gaps=all_gaps, now_unix=time.time())
+            observation_segments = []
+            for track in tracks:
+                epoch_token = 1
+                parts = str(track['key']).split(':')
+                if len(parts) >= 2 and parts[1].startswith('E') and parts[1][1:].isdigit():
+                    epoch_token = int(parts[1][1:])
+                cam_gaps = [g for g in all_gaps if g.get('camera_id') == track['camera']]
+                observation_segments.append({
+                    'segment_id': track['key'],
+                    'camera_id': track['camera'],
+                    'tracker_epoch': epoch_token,
+                    'start_at': _utc_iso(track['start']),
+                    'end_at': _utc_iso(track['end']),
+                    'coverage_state': 'partial' if cam_gaps else 'complete',
+                    'model_version': Path(cfg.model).name,
+                })
+            last_analytics = {
+                'tracklets': len(tracks),
+                'linked_pairs': sum(candidate['status'] == 'linked' for candidate in candidates),
+                'candidate_outcomes': {
+                    'confirmed': sum(c.get('outcome') == 'confirmed' for c in candidates),
+                    'uncertain': sum(c.get('outcome') == 'uncertain' for c in candidates),
+                    'rejected': sum(c.get('outcome') == 'rejected' for c in candidates),
+                },
+                'recent_events': events[-50:],
+                'rule_events': live_rule_out['events'][-50:],
+                'possible_next_cameras': predictions[-100:],
+                'observation_segments': observation_segments[-200:],
+            }
         now_unix = time.time()
         payload = {
             'version': 1, 'run_id': run_id, 'updated_unix': now_unix,

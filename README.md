@@ -53,7 +53,8 @@ SENTINEL_Production/
 ├── citic_core.py                  # Offline analytics and YOLO/ByteTrack
 ├── live_bridge.py                 # Local live/file bridge CLI
 ├── site_security.py               # Site topology and review-event logic
-├── video_processing/              # Capture workers, queues, health
+├── video_processing/              # Person 1: Capture/processing workers, queues, health
+├── multi_camera_intelligence/     # Person 2: Cross-camera association, rules, metadata, evaluation
 ├── configs/                       # Production and experimental examples
 ├── data/CITIC/                    # Dataset metadata and ground truth
 ├── models/                        # Local-only model weights, when supplied
@@ -190,7 +191,7 @@ The evaluation tools write timestamped results under `outputs/person1/detection/
 
 ## 20. Validation Results
 
-The latest Person 1 verification pass ran **109 automated tests** (including real local YOLO11n + ByteTrack + multi-camera bridge tests, Streamlit `app.py` render check, worker restart recovery, Windows atomic-replace retry, clock/timestamp discontinuity, and manifest checksum checks); current detailed evidence is in [Person 1 validation](docs/PERSON_1_VALIDATION_REPORT.md). Historical validation records are in [Validation](docs/operations/validation.md) and [Validation V1](docs/operations/validation_v1.md). Video FPS and tracking IDs are not accuracy measurements.
+The latest verification pass ran **121 automated tests** (covering Person 1 real local YOLO11n + ByteTrack + multi-camera bridge + Streamlit `app.py` render + worker restart/health hardening, and Person 2 cross-camera association, clock uncertainty, versioned rule engine, coverage-gap handling, and calibration/holdout evaluation); see [Person 1 validation](docs/PERSON_1_VALIDATION_REPORT.md) and [Person 2 evaluation report](docs/PERSON_2_EVALUATION_REPORT.md). Historical validation records are in [Validation](docs/operations/validation.md) and [Validation V1](docs/operations/validation_v1.md). Video FPS and tracking IDs are not accuracy measurements.
 
 ## 21. Known Limitations
 
