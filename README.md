@@ -205,10 +205,26 @@ See [Person 1 validation](docs/PERSON_1_VALIDATION_REPORT.md), [Person 2 evaluat
   - Real-video 2D detection (`mAP`, precision/recall/F1) and single-camera MOT (`IDF1`, `HOTA`, `MOTA`) require image-space 2D annotations (bundled CITIC GT contains floor/world coordinates only).
   - Real-site cross-camera identity accuracy and production person-ReID validation require consented pilot footage with cross-camera identity labels and vetted local Re-ID weights (synthetic staged benchmarks do not prove real-world site accuracy).
   - Physical webcam, RTSP/NVR stream resilience, CUDA GPU multi-camera capacity benchmarking, and long-running deployment validation require target site hardware and infrastructure.
+  - Real PostgreSQL database deployment/restore drills, live external OIDC Identity Provider integration, and real vendor VMS/NVR connectivity remain deferred pending external infrastructure (Person 3 software layer is implemented and verified with Alembic migrations, SQLite isolated tests, and `MockVMSAdapter`).
 - **Operational & product boundaries:**
   - Duplicate filtering may suppress distinct people with heavily overlapping boxes; no false-suppression rate is claimed.
   - Repeated detector failures can age tracks out. A failed frame cannot be reconstructed by the empty-update recovery policy.
-  - There is no production authentication/RBAC, SIEM/VMS integration, or privacy/security certification (Person 3 / Person 4 scope).
+  - There is no privacy/security certification or Person 4 Frontend/RAG/LLM subsystem yet.
+
+## 21b. Backend API, Database & Security (Person 3)
+
+The modular FastAPI backend lives in `backend/` with separate dependencies in `requirements-backend.txt` and environment template `.env.example`:
+
+```bash
+.venv/bin/pip install -r requirements-backend.txt
+cp .env.example .env  # set SENTINEL_DATABASE_URL and a strong SENTINEL_JWT_SECRET_KEY
+.venv/bin/alembic -c backend/alembic.ini upgrade head
+.venv/bin/uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+# Optional isolated outbox worker:
+.venv/bin/python -m backend.app.workers.outbox_worker
+```
+
+See [Person 3 Backend Implementation](docs/PERSON_3_BACKEND_IMPLEMENTATION.md), [Backend Architecture](docs/architecture/backend_architecture.md), [Database Schema](docs/database/schema.md), [Authentication & Authorization](docs/security/authentication_and_authorization.md), [VMS Integration](docs/integrations/vms_integration.md), [Backup & Recovery](docs/operations/backup_and_recovery.md), and [Person 3 Final Report](docs/PERSON_3_FINAL_REPORT.md).
 
 ## 22. Development Guidelines
 
