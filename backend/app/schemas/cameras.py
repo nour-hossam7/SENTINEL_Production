@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 class CameraCreate(BaseModel):
     camera_id: str = Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_.:-]+$")
+    site_id: str = Field(default="default", min_length=1, max_length=128)
     name: str = Field(min_length=1, max_length=200)
     location: Optional[str] = Field(default=None, max_length=255)
     status: str = Field(default="offline", max_length=32)
@@ -18,6 +19,7 @@ class CameraCreate(BaseModel):
 
 
 class CameraUpdate(BaseModel):
+    site_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
     name: Optional[str] = Field(default=None, min_length=1, max_length=200)
     location: Optional[str] = Field(default=None, max_length=255)
     status: Optional[str] = Field(default=None, max_length=32)
@@ -29,6 +31,7 @@ class CameraUpdate(BaseModel):
 class CameraRead(BaseModel):
     id: int
     camera_id: str
+    site_id: str = "default"
     name: str
     location: Optional[str] = None
     status: str

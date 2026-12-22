@@ -8,10 +8,17 @@ from sqlalchemy.orm import Session
 
 from ....core.config import Settings
 from ....core.exceptions import NotFoundError
-from ....core.permissions import Permissions, get_app_settings, get_db_session, require_permissions
+from ....core.permissions import (
+    Permissions,
+    enforce_site_access,
+    get_app_settings,
+    get_db_session,
+    permitted_sites_for_user,
+    require_permissions,
+)
 from ....models.auth import User
 from ....models.surveillance import ReviewRecord
-from ....repositories.surveillance import ReviewRepository
+from ....repositories.surveillance import EventRepository, ReviewRepository
 from ....schemas.common import PaginatedResponse
 from ....schemas.surveillance import ReviewCreateRequest, ReviewRead
 from ....services.review_service import ReviewService
@@ -57,12 +64,17 @@ def list_reviews(
     reviewer_id: Optional[int] = Query(default=None, ge=1),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    _actor: User = Depends(require_permissions(Permissions.EVENTS_READ)),
+    actor: User = Depends(require_permissions(Permissions.EVENTS_READ)),
     db: Session = Depends(get_db_session),
 ) -> PaginatedResponse[ReviewRead]:
+    if event_id is not None:
+        ev = EventRepository(db).get_by_id_or_event_id(event_id)
+        if ev is not None:
+            enforce_site_access(actor, ev.site_id)
     rows, total = ReviewRepository(db).list_reviews(
         event_id=event_id,
         reviewer_id=reviewer_id,
+        allowed_sites=permitted_sites_for_user(actor),
         limit=limit,
         offset=offset,
     )
@@ -72,10 +84,13 @@ def list_reviews(
 @router.get("/reviews/{review_id}", response_model=ReviewRead)
 def get_review(
     review_id: int,
-    _actor: User = Depends(require_permissions(Permissions.EVENTS_READ)),
+    actor: User = Depends(require_permissions(Permissions.EVENTS_READ)),
     db: Session = Depends(get_db_session),
 ) -> ReviewRead:
     row = ReviewRepository(db).get_by_id(review_id)
     if row is None:
         raise NotFoundError(f"Review {review_id} not found")
+    ev = EventRepository(db).get_by_event_id(row.event_id)
+    if ev is not None:
+        enforce_site_access(actor, ev.site_id)
     return _to_review_read(row)

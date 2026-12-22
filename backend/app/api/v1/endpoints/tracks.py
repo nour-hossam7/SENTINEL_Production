@@ -7,10 +7,16 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from ....core.exceptions import NotFoundError
-from ....core.permissions import Permissions, get_db_session, require_permissions
+from ....core.permissions import (
+    Permissions,
+    enforce_site_access,
+    get_db_session,
+    permitted_sites_for_user,
+    require_permissions,
+)
 from ....models.auth import User
 from ....models.surveillance import TrackSegmentRecord
-from ....repositories.surveillance import TrackingRepository
+from ....repositories.surveillance import CameraRepository, TrackingRepository
 from ....schemas.common import PaginatedResponse
 from ....schemas.surveillance import TrackSegmentRead
 
@@ -46,12 +52,13 @@ def list_tracks(
     tracker_epoch: Optional[int] = Query(default=None, ge=1),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    _actor: User = Depends(require_permissions(Permissions.TRACKS_READ)),
+    actor: User = Depends(require_permissions(Permissions.TRACKS_READ)),
     db: Session = Depends(get_db_session),
 ) -> PaginatedResponse[TrackSegmentRead]:
     rows, total = TrackingRepository(db).list_segments(
         camera_id=camera_id,
         tracker_epoch=tracker_epoch,
+        allowed_sites=permitted_sites_for_user(actor),
         limit=limit,
         offset=offset,
     )
@@ -61,10 +68,13 @@ def list_tracks(
 @router.get("/{track_identifier}", response_model=TrackSegmentRead)
 def get_track(
     track_identifier: str,
-    _actor: User = Depends(require_permissions(Permissions.TRACKS_READ)),
+    actor: User = Depends(require_permissions(Permissions.TRACKS_READ)),
     db: Session = Depends(get_db_session),
 ) -> TrackSegmentRead:
     row = TrackingRepository(db).get_segment_by_id_or_segment_id(track_identifier)
     if row is None:
         raise NotFoundError(f"Track segment '{track_identifier}' not found")
+    cam = CameraRepository(db).get_by_camera_id(row.camera_id)
+    if cam is not None:
+        enforce_site_access(actor, cam.site_id)
     return to_track_segment_read(row)

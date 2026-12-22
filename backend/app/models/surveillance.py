@@ -32,6 +32,7 @@ class Camera(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     camera_id: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
+    site_id: Mapped[str] = mapped_column(String(128), nullable=False, default="default", index=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     location: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="offline", index=True)

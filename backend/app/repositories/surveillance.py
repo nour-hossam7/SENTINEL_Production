@@ -31,9 +31,25 @@ class CameraRepository:
                 return by_pk
         return self.get_by_camera_id(identifier)
 
-    def list_cameras(self, *, status: Optional[str] = None, limit: int = 50, offset: int = 0) -> tuple[list[Camera], int]:
+    def list_cameras(
+        self,
+        *,
+        site_id: Optional[str] = None,
+        allowed_sites: Optional[list[str]] = None,
+        status: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[Camera], int]:
         base = select(Camera)
         count_q = select(func.count(Camera.id))
+        if allowed_sites is not None:
+            if not allowed_sites:
+                return [], 0
+            base = base.where(Camera.site_id.in_(allowed_sites))
+            count_q = count_q.where(Camera.site_id.in_(allowed_sites))
+        if site_id:
+            base = base.where(Camera.site_id == site_id)
+            count_q = count_q.where(Camera.site_id == site_id)
         if status:
             base = base.where(Camera.status == status)
             count_q = count_q.where(Camera.status == status)
@@ -70,11 +86,21 @@ class TrackingRepository:
         *,
         camera_id: Optional[str] = None,
         tracker_epoch: Optional[int] = None,
+        allowed_sites: Optional[list[str]] = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[TrackSegmentRecord], int]:
         base = select(TrackSegmentRecord)
         count_q = select(func.count(TrackSegmentRecord.id))
+        if allowed_sites is not None:
+            if not allowed_sites:
+                return [], 0
+            base = base.join(Camera, Camera.camera_id == TrackSegmentRecord.camera_id).where(
+                Camera.site_id.in_(allowed_sites)
+            )
+            count_q = count_q.join(Camera, Camera.camera_id == TrackSegmentRecord.camera_id).where(
+                Camera.site_id.in_(allowed_sites)
+            )
         if camera_id:
             base = base.where(TrackSegmentRecord.camera_id == camera_id)
             count_q = count_q.where(TrackSegmentRecord.camera_id == camera_id)
@@ -111,11 +137,21 @@ class TrackingRepository:
         camera_id: Optional[str] = None,
         track_segment_id: Optional[str] = None,
         tracker_epoch: Optional[int] = None,
+        allowed_sites: Optional[list[str]] = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[TrackingObservationRecord], int]:
         base = select(TrackingObservationRecord)
         count_q = select(func.count(TrackingObservationRecord.id))
+        if allowed_sites is not None:
+            if not allowed_sites:
+                return [], 0
+            base = base.join(Camera, Camera.camera_id == TrackingObservationRecord.camera_id).where(
+                Camera.site_id.in_(allowed_sites)
+            )
+            count_q = count_q.join(Camera, Camera.camera_id == TrackingObservationRecord.camera_id).where(
+                Camera.site_id.in_(allowed_sites)
+            )
         if camera_id:
             base = base.where(TrackingObservationRecord.camera_id == camera_id)
             count_q = count_q.where(TrackingObservationRecord.camera_id == camera_id)
@@ -243,11 +279,21 @@ class ReviewRepository:
         *,
         event_id: Optional[str] = None,
         reviewer_id: Optional[int] = None,
+        allowed_sites: Optional[list[str]] = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[ReviewRecord], int]:
         base = select(ReviewRecord)
         count_q = select(func.count(ReviewRecord.id))
+        if allowed_sites is not None:
+            if not allowed_sites:
+                return [], 0
+            base = base.join(EventRecord, EventRecord.event_id == ReviewRecord.event_id).where(
+                EventRecord.site_id.in_(allowed_sites)
+            )
+            count_q = count_q.join(EventRecord, EventRecord.event_id == ReviewRecord.event_id).where(
+                EventRecord.site_id.in_(allowed_sites)
+            )
         if event_id:
             base = base.where(ReviewRecord.event_id == event_id)
             count_q = count_q.where(ReviewRecord.event_id == event_id)

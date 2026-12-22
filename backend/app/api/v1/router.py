@@ -15,6 +15,7 @@ from .endpoints import (
     outbox,
     reviews,
     roles,
+    system,
     tracks,
     users,
 )
@@ -33,3 +34,4 @@ api_v1_router.include_router(reviews.router)
 api_v1_router.include_router(evidence.router)
 api_v1_router.include_router(audit.router)
 api_v1_router.include_router(outbox.router)
+api_v1_router.include_router(system.router)

@@ -31,6 +31,7 @@ class CameraService:
         self,
         *,
         camera_id: str,
+        site_id: str = "default",
         name: str,
         location: Optional[str],
         status: str,
@@ -45,6 +46,7 @@ class CameraService:
         safe_cfg = sanitize_value(dict(configuration or {}))
         cam = Camera(
             camera_id=camera_id,
+            site_id=(site_id or "default").strip() or "default",
             name=name,
             location=location,
             status=status,
@@ -59,7 +61,7 @@ class CameraService:
             resource_id=cam.camera_id,
             result="success",
             actor=actor,
-            metadata={"name": cam.name, "location": cam.location},
+            metadata={"name": cam.name, "site_id": cam.site_id, "location": cam.location},
         )
         self.db.commit()
         return cam
@@ -68,6 +70,7 @@ class CameraService:
         self,
         identifier: str,
         *,
+        site_id: Optional[str] = None,
         name: Optional[str] = None,
         location: Optional[str] = None,
         status: Optional[str] = None,
@@ -81,6 +84,9 @@ class CameraService:
             raise NotFoundError(f"Camera '{identifier}' not found")
 
         changed_fields: list[str] = []
+        if site_id is not None:
+            cam.site_id = site_id.strip() or "default"
+            changed_fields.append("site_id")
         if name is not None:
             cam.name = name
             changed_fields.append("name")

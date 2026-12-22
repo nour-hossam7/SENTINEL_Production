@@ -7,7 +7,13 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from ....core.config import Settings
-from ....core.permissions import Permissions, get_app_settings, get_db_session, require_permissions
+from ....core.permissions import (
+    Permissions,
+    get_app_settings,
+    get_db_session,
+    permitted_sites_for_user,
+    require_permissions,
+)
 from ....models.auth import User
 from ....models.surveillance import TrackingObservationRecord
 from ....repositories.surveillance import TrackingRepository
@@ -65,13 +71,14 @@ def list_observations(
     tracker_epoch: Optional[int] = Query(default=None, ge=1),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    _actor: User = Depends(require_permissions(Permissions.OBSERVATIONS_READ)),
+    actor: User = Depends(require_permissions(Permissions.OBSERVATIONS_READ)),
     db: Session = Depends(get_db_session),
 ) -> PaginatedResponse[ObservationRead]:
     rows, total = TrackingRepository(db).list_observations(
         camera_id=camera_id,
         track_segment_id=track_segment_id,
         tracker_epoch=tracker_epoch,
+        allowed_sites=permitted_sites_for_user(actor),
         limit=limit,
         offset=offset,
     )
